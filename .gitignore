@@ -4,3 +4,5 @@ data/processed/
 
 # Generated artifacts
 artifacts/
+_pyacache__/
+*.pyc

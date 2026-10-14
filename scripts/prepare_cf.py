@@ -11,8 +11,6 @@ import sqlite3
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CATALOGUE = ROOT / "data/processed/meta/2000_electronic/2000_elec.jsonl"
-DEFAULT_REVIEWS = ROOT / "data/processed/review/2000_electronic/interactions.jsonl"
 
 
 def valid_id(value):
@@ -141,19 +139,35 @@ def prepare_cf(source, catalogue, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, default=DEFAULT_REVIEWS)
-    parser.add_argument("--catalogue", type=Path, default=DEFAULT_CATALOGUE)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_REVIEWS.parent / "cf")
+    parser.add_argument("--strategy", choices=("first", "popular", "popularity_ranked", "interaction-focused"), default="first",
+                        help="Catalogue strategy (must match prepare_catalogue.py and prepare_review.py).")
+    parser.add_argument("--count", type=int, default=2000,
+                        help="Catalogue product count, not an interaction limit (default: %(default)s).")
+    parser.add_argument("--input", type=Path,
+                        help="Override data/processed/review/<strategy-folder>/<count>_electronic/interactions.jsonl.")
+    parser.add_argument("--catalogue", type=Path,
+                        help="Override data/processed/meta/<strategy-folder>/<count>_electronic/<count>_elec.jsonl.")
+    parser.add_argument("--output-dir", type=Path,
+                        help="Override data/processed/review/<strategy-folder>/<count>_electronic/cf/.")
     args = parser.parse_args()
+    if args.count <= 0:
+        parser.error("Count must be a positive integer.")
+    strategy_folder = "popularity_ranked" if args.strategy in ("popular", "popularity_ranked") else args.strategy
+    review_folder = ROOT / f"data/processed/review/{strategy_folder}/{args.count}_electronic"
+    source = args.input if args.input is not None else review_folder / "interactions.jsonl"
+    catalogue = args.catalogue if args.catalogue is not None else (
+        ROOT / f"data/processed/meta/{strategy_folder}/{args.count}_electronic/{args.count}_elec.jsonl"
+    )
+    output_dir = args.output_dir if args.output_dir is not None else review_folder / "cf"
     try:
-        summary = prepare_cf(args.input, args.catalogue, args.output_dir)
+        summary = prepare_cf(source, catalogue, output_dir)
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.exit(1, f"Error: {error}\n")
     print(f"Saved {summary['interactions']:,} interactions; {summary['unique_users']:,} users; "
           f"{summary['unique_products']:,}/{summary['catalogue_products']:,} products. "
           f"Multi-product users: {summary['users_with_multiple_products']:,}; "
           f"sparsity: {summary['sparsity']:.4%}; duplicates removed: {summary['duplicate_records_removed']:,}.")
-    print(f"Outputs: {args.output_dir}")
+    print(f"Outputs: {output_dir}")
 
 
 if __name__ == "__main__":

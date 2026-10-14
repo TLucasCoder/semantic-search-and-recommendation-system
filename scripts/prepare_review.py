@@ -67,16 +67,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path,
                         default=PROJECT_ROOT / "data/raw/review/Electronics.jsonl")
+    parser.add_argument("--strategy", choices=("first", "popular", "popularity_ranked", "interaction-focused"), default="first",
+                        help="Catalogue selection strategy (must match prepare_catalogue.py).")
+    parser.add_argument("--count", type=int, default=2000,
+                        help="Catalogue product count, not a review limit (default: %(default)s).")
     parser.add_argument("--catalogue", type=Path,
-                        default=PROJECT_ROOT / "data/processed/meta/2000_electronic/2000_elec.jsonl")
+                        help="Override the catalogue path selected by strategy and count.")
     parser.add_argument("--output", type=Path,
-                        default=PROJECT_ROOT / "data/processed/review/2000_electronic/interactions.jsonl")
+                        help="Override data/processed/review/<strategy-folder>/<count>_electronic/interactions.jsonl.")
     args = parser.parse_args()
+    if args.count <= 0:
+        parser.error("Count must be a positive integer.")
+    strategy_folder = "popularity_ranked" if args.strategy in ("popular", "popularity_ranked") else args.strategy
+    catalogue = args.catalogue if args.catalogue is not None else (
+        PROJECT_ROOT / f"data/processed/meta/{strategy_folder}/{args.count}_electronic/{args.count}_elec.jsonl"
+    )
+    output = args.output if args.output is not None else (
+        PROJECT_ROOT / f"data/processed/review/{strategy_folder}/{args.count}_electronic/interactions.jsonl"
+    )
     try:
-        stats = prepare_reviews(args.input, args.catalogue, args.output)
+        stats = prepare_reviews(args.input, catalogue, output)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"Error: {error}\n")
-    args.output.with_suffix(".stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+    output.with_suffix(".stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(stats, indent=2))
 
 
