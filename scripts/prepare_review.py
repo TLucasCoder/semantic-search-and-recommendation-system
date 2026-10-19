@@ -26,6 +26,12 @@ def prepare_reviews(source: Path, catalogue: Path, destination: Path) -> dict:
     users = {}
     products = Counter()
     scanned = matched = 0
+    skipped = Counter()
+    skipped_examples = {}
+
+    def skip(reason, line_number):
+        skipped[reason] += 1
+        skipped_examples.setdefault(reason, line_number)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -34,17 +40,32 @@ def prepare_reviews(source: Path, catalogue: Path, destination: Path) -> dict:
             temporary = Path(output.name)
             with source.open(encoding="utf-8") as stream:
                 for scanned, line in enumerate(stream, 1):
-                    review = json.loads(line)
+                    try:
+                        review = json.loads(line)
+                    except json.JSONDecodeError:
+                        skip("malformed_json", scanned)
+                        continue
+                    if not isinstance(review, dict):
+                        skip("non_object", scanned)
+                        continue
                     product_id = review.get("parent_asin")
+                    if not isinstance(product_id, str) or not product_id.strip():
+                        skip("invalid_product_id", scanned)
+                        continue
                     if product_id not in product_ids:
                         continue
                     user_id = review.get("user_id")
                     rating = review.get("rating")
                     timestamp = review.get("timestamp")
-                    if (not isinstance(user_id, str) or not user_id
-                            or type(rating) not in (int, float) or not 1 <= rating <= 5
-                            or type(timestamp) is not int or timestamp < 0):
-                        raise ValueError(f"Invalid interaction on line {scanned}.")
+                    if not isinstance(user_id, str) or not user_id.strip():
+                        skip("invalid_user_id", scanned)
+                        continue
+                    if type(rating) not in (int, float) or not 1 <= rating <= 5:
+                        skip("invalid_rating", scanned)
+                        continue
+                    if type(timestamp) is not int or not 0 <= timestamp <= 9223372036854775807:
+                        skip("invalid_timestamp", scanned)
+                        continue
                     output.write(json.dumps({"user_id": user_id, "parent_asin": product_id,
                                              "rating": rating, "timestamp": timestamp}) + "\n")
                     users.setdefault(user_id, set()).add(product_id)
@@ -60,7 +81,10 @@ def prepare_reviews(source: Path, catalogue: Path, destination: Path) -> dict:
             "catalogue_products": len(product_ids), "products_with_reviews": len(products),
             "users": len(users),
             "users_with_multiple_products": sum(len(items) > 1 for items in users.values()),
-            "unique_user_product_pairs": sum(map(len, users.values()))}
+            "unique_user_product_pairs": sum(map(len, users.values())),
+            "skipped_invalid_records": sum(skipped.values()),
+            "skipped_by_reason": dict(skipped),
+            "first_skipped_line_by_reason": skipped_examples}
 
 
 def main() -> None:

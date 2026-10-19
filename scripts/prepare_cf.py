@@ -37,6 +37,7 @@ def prepare_cf(source, catalogue, destination):
     if destination.exists():
         raise ValueError("Output directory already exists; choose a new destination.")
     products = set()
+    product_metadata = {}
     catalogue_rows = 0
     with catalogue.open(encoding="utf-8") as stream:
         for number, line in enumerate(stream, 1):
@@ -48,6 +49,10 @@ def prepare_cf(source, catalogue, destination):
             except (ValueError, TypeError) as error:
                 raise ValueError(f"Invalid catalogue record on line {number}") from error
             products.add(product)
+            product_metadata.setdefault(product, {
+                "average_rating": row.get("average_rating"),
+                "rating_number": row.get("rating_number"),
+            })
             catalogue_rows += 1
     if not products:
         raise ValueError("Catalogue is empty.")
@@ -109,7 +114,8 @@ def prepare_cf(source, catalogue, destination):
                 {"user_id": user, "user_index": user_indices[user], "interaction_count": count}
                 for user, count in users.items()))
             write_jsonl(output / "items.jsonl", (
-                {"parent_asin": product, "item_index": index, "interaction_count": item_counts.get(product, 0)}
+                {"parent_asin": product, "item_index": index, "interaction_count": item_counts.get(product, 0),
+                 **product_metadata[product]}
                 for product, index in product_indices.items()))
             summary = {
                 "schema_version": 1,

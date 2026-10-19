@@ -63,6 +63,19 @@ class PrepareCFTests(unittest.TestCase):
         self.assertAlmostEqual(summary["density"], 2 / 6)
         self.assertTrue(summary["catalogue_membership_verified"])
 
+    def test_item_metadata_is_copied_without_changing_review_rating(self):
+        self.catalogue.write_text(
+            '{"parent_asin":"A","average_rating":4.6,"rating_number":123}\n'
+            '{"parent_asin":"B"}\n', encoding="utf-8")
+        _, output = self.run_rows([self.row(rating=2)])
+        items = self.read(output, "items.jsonl")
+        self.assertEqual(items[0]["average_rating"], 4.6)
+        self.assertEqual(items[0]["rating_number"], 123)
+        self.assertEqual(items[0]["interaction_count"], 1)
+        self.assertIsNone(items[1]["average_rating"])
+        self.assertIsNone(items[1]["rating_number"])
+        self.assertEqual(self.read(output, "interactions.jsonl")[0]["rating"], 2)
+
     def test_invalid_catalogue_empty_matches_and_no_overwrite(self):
         _, output = self.run_rows([self.row()])
         before = (output / "interactions.jsonl").read_bytes()
