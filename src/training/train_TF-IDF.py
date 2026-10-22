@@ -6,6 +6,7 @@ Run from the project root:
 
 from argparse import ArgumentParser
 from pathlib import Path
+import string
 
 import joblib
 from scipy.sparse import save_npz
@@ -15,7 +16,7 @@ from src.data.loader import Default_metadata, PROJECT_ROOT, load_catalogue
 
 
 DEFAULT_OUTPUT = PROJECT_ROOT / "artifacts/tfidf"
-
+ngram_range = (1, 2)  # unigrams and bigrams
 
 def train_tfidf(documents: list[str]):
     """Return the fitted vectorizer and sparse product-by-term matrix.
@@ -26,17 +27,12 @@ def train_tfidf(documents: list[str]):
     if not documents or not any(document.strip() for document in documents):
         raise ValueError("The catalogue contains no usable product text.")
 
-    # YOUR PART 1: create a TfidfVectorizer and assign it to `vectorizer`.
-    # Start with stop_words="english", ngram_range=(1, 2), min_df=1,
-    # and sublinear_tf=True. Leave norm at its default ("l2") so that
-    # dot products between rows give cosine similarity later.
-    #
-    # YOUR PART 2: call vectorizer.fit_transform(documents) and assign
-    # the result to `matrix`. Fit learns the vocabulary and IDF weights;
-    # transform creates one sparse TF-IDF row per product.
-    #
-    # YOUR PART 3: return vectorizer, matrix.
-    raise NotImplementedError("Complete the three TODO steps in train_tfidf first.")
+    vectorizer = TfidfVectorizer(stop_words="english", ngram_range=ngram_range, 
+                                 min_df=1, sublinear_tf=True)
+    
+    
+    result = vectorizer.fit_transform(documents)
+    return vectorizer, result
 
 
 def save_model(output: Path, vectorizer, matrix, item_ids, metadata) -> None:
@@ -60,6 +56,7 @@ def main() -> None:
     try:
         item_ids, documents, metadata = load_catalogue(args.input)
         print(f"Loaded {len(item_ids)} products from {args.input}")
+        print(documents[0])
         vectorizer, matrix = train_tfidf(documents)
 
         # Save the model and matrix to disk for later use in search and retrieval.
