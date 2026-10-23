@@ -6,9 +6,12 @@ Run from the project root:
 
 from argparse import ArgumentParser
 from pathlib import Path
-import string
+import hashlib
+import json
+import time
 
 import joblib
+import sklearn
 from scipy.sparse import save_npz
 from sklearn.feature_extraction.text import TfidfVectorizer
 
@@ -56,11 +59,21 @@ def main() -> None:
     try:
         item_ids, documents, metadata = load_catalogue(args.input)
         print(f"Loaded {len(item_ids)} products from {args.input}")
-        print(documents[0])
+        started = time.perf_counter()
         vectorizer, matrix = train_tfidf(documents)
 
         # Save the model and matrix to disk for later use in search and retrieval.
         save_model(args.output, vectorizer, matrix, item_ids, metadata)
+        manifest = {
+            "input_sha256": hashlib.sha256(args.input.read_bytes()).hexdigest(),
+            "sklearn_version": sklearn.__version__,
+            "parameters": {key: vectorizer.get_params()[key] for key in
+                           ("stop_words", "ngram_range", "min_df", "sublinear_tf", "norm")},
+            "products": matrix.shape[0], "terms": matrix.shape[1],
+            "nonzero_entries": matrix.nnz,
+            "build_and_save_seconds": time.perf_counter() - started,
+        }
+        (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     except (OSError, ValueError, NotImplementedError) as error:
         parser.exit(1, f"Error: {error}\n")
 
