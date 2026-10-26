@@ -11,8 +11,11 @@ from src.data.loader import load_cf_data, Default_items, Default_users
 
 
 class MatrixFactorisationTrainer(nn.Module):
-    def __init__(self, num_users, num_items, k_factor=32):
+    def __init__(self, num_users, num_items, k_factor=32, global_mean=0.0):
         super().__init__()
+        self.register_buffer("global_mean", torch.tensor(float(global_mean)))
+        self.register_buffer("seen_users", torch.zeros(num_users, dtype=torch.bool))
+        self.register_buffer("seen_items", torch.zeros(num_items, dtype=torch.bool))
         self.user_embedding = nn.Embedding(num_users, k_factor)
         self.item_embedding = nn.Embedding(num_items, k_factor)
         self.num_items = num_items
@@ -31,54 +34,86 @@ class MatrixFactorisationTrainer(nn.Module):
         user_vec = self.user_embedding(user_indices)
         item_vec = self.item_embedding(item_indices)
         interaction = (user_vec * item_vec).sum(dim=1)
-        return (interaction +
+        return (self.global_mean + interaction +
                 self.user_bias(user_indices).squeeze(-1) +
                 self.item_bias(item_indices).squeeze(-1)
         )  # Dot product
 
-@torch.no_grad()
-def evaluate_metrics(model, data_loader):
-    """Compute rating prediction metrics, weighted by interaction count.
+class RatingMetrics:
+    """Accumulate metrics without retaining all predictions in memory."""
 
-    R-squared is undefined (NaN) for constant targets or fewer than two ratings.
-    Predictions are evaluated as returned by the model, without clipping.
+    def __init__(self, baseline):
+        self.baseline = baseline
+        self.count = 0
+        self.squared_error = self.absolute_error = 0.0
+        self.target_sum = self.target_squared_sum = 0.0
+        self.prediction_sum = self.baseline_squared_error = 0.0
+        self.prediction_min = float("inf")
+        self.prediction_max = float("-inf")
+
+    def update(self, predictions, targets):
+        if targets.numel() == 0:
+            return
+        predictions, targets = predictions.double(), targets.double()
+        errors = predictions - targets
+        self.count += targets.numel()
+        self.squared_error += errors.square().sum().item()
+        self.absolute_error += errors.abs().sum().item()
+        self.target_sum += targets.sum().item()
+        self.target_squared_sum += targets.square().sum().item()
+        self.prediction_sum += predictions.sum().item()
+        self.prediction_min = min(self.prediction_min, predictions.min().item())
+        self.prediction_max = max(self.prediction_max, predictions.max().item())
+        self.baseline_squared_error += (targets - self.baseline).square().sum().item()
+
+    def result(self):
+        if not self.count:
+            return {"count": 0}
+        mse = self.squared_error / self.count
+        variation = self.target_squared_sum - self.target_sum ** 2 / self.count
+        return {
+            "count": self.count, "mse": mse, "rmse": math.sqrt(mse),
+            "mae": self.absolute_error / self.count,
+            "r2": 1 - self.squared_error / variation
+            if self.count >= 2 and variation > 0 else float("nan"),
+            "prediction_mean": self.prediction_sum / self.count,
+            "prediction_min": self.prediction_min,
+            "prediction_max": self.prediction_max,
+            "baseline_rmse": math.sqrt(self.baseline_squared_error / self.count),
+        }
+
+
+@torch.no_grad()
+def evaluate_metrics(model, data_loader, report_groups=False):
+    """Evaluate raw ratings; warm means both user and item occurred in training.
+
+    R2 is NaN for constant targets or fewer than two observations. Cold scores
+    use the model's raw predictions, including embeddings unseen in training.
     """
     device = next(model.parameters()).device
+    baseline = model.global_mean.item()
+    overall = RatingMetrics(baseline)
+    warm, cold = RatingMetrics(baseline), RatingMetrics(baseline)
     was_training = model.training
     model.eval()
-    squared_error = 0.0
-    absolute_error = 0.0
-    target_sum = 0.0
-    target_squared_sum = 0.0
-    count = 0
     try:
         for user_idx, item_idx, rating in data_loader:
-            user_idx = user_idx.to(device)
-            item_idx = item_idx.to(device)
-            rating = rating.to(device)
+            user_idx, item_idx, rating = (tensor.to(device) for tensor in
+                                          (user_idx, item_idx, rating))
             predictions = model(user_idx, item_idx)
-
-            targets = rating.double()
-            errors = predictions.double() - targets
-            squared_error += errors.square().sum().item()
-            absolute_error += errors.abs().sum().item()
-            target_sum += targets.sum().item()
-            target_squared_sum += targets.square().sum().item()
-            count += rating.numel()
+            overall.update(predictions, rating)
+            if report_groups:
+                mask = model.seen_users[user_idx] & model.seen_items[item_idx]
+                warm.update(predictions[mask], rating[mask])
+                cold.update(predictions[~mask], rating[~mask])
     finally:
         model.train(was_training)
-    if count == 0:
+    if not overall.count:
         raise ValueError("Cannot evaluate an empty dataset.")
-    mse = squared_error / count
-    total_variation = target_squared_sum - target_sum ** 2 / count
-    return {
-        "rmse": math.sqrt(mse),
-        "mae": absolute_error / count,
-        "mse": mse,
-        "r2": 1 - squared_error / total_variation
-        if count >= 2 and total_variation > 0 else float("nan"),
-        "count": count,
-    }
+    result = overall.result()
+    if report_groups:
+        result.update(warm=warm.result(), cold=cold.result())
+    return result
 
 
 def evaluate_rmse(model, data_loader):
@@ -97,9 +132,21 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=20, lr=0
         num_users = num_users,
         num_items = num_items,
         k_factor = k_factor)
+    # Read only the training partition; no validation/test statistics leak in.
+    rating_sum = 0.0
+    rating_count = 0
+    for users, items, ratings in train_loader:
+        rating_sum += ratings.double().sum().item()
+        rating_count += ratings.numel()
+        model.seen_users[users] = True
+        model.seen_items[items] = True
+    if not rating_count:
+        raise ValueError("Cannot train on an empty dataset.")
+    model.global_mean.fill_(rating_sum / rating_count)
+    tqdm.write(f"Training mean rating: {model.global_mean.item():.4f}")
     model.to(device)
 
-    optimizer = torch.optim.SGD(
+    optimizer = torch.optim.Adam(
         model.parameters(),
         lr=lr,
         weight_decay=1e-4
@@ -182,11 +229,20 @@ def main() -> None:
     model = train_model(train_loader, num_users, num_items, k_factor=32,
                         validation_loader=validation_loader)
     save_model(model, Path("artifacts/matrix_factorization"))
-    test_metrics = evaluate_metrics(model, test_loader)
-    print(f"Test metrics ({test_metrics['count']} ratings): "
-          f"RMSE={test_metrics['rmse']:.4f}, MAE={test_metrics['mae']:.4f}, "
-          f"MSE={test_metrics['mse']:.4f}, R²={test_metrics['r2']:.4f}")
-    
+    test_metrics = evaluate_metrics(model, test_loader, report_groups=True)
+    for label, metrics in (("All test interactions", test_metrics),
+                           ("Warm: user and item seen in training", test_metrics["warm"]),
+                           ("Cold: user or item unseen in training", test_metrics["cold"])):
+        if not metrics["count"]:
+            print(f"{label}: 0 ratings (metrics unavailable)")
+            continue
+        print(f"{label} ({metrics['count']} ratings): "
+              f"RMSE={metrics['rmse']:.4f}, MAE={metrics['mae']:.4f}, "
+              f"MSE={metrics['mse']:.4f}, R2={metrics['r2']:.4f}\n"
+              f"  Prediction mean={metrics['prediction_mean']:.4f}, "
+              f"range=[{metrics['prediction_min']:.4f}, {metrics['prediction_max']:.4f}], "
+              f"training-mean baseline RMSE={metrics['baseline_rmse']:.4f}")
+
 
 if __name__ == "__main__":
     main()
