@@ -1,88 +1,158 @@
-from collections import defaultdict, Counter
 from argparse import ArgumentParser
 from pathlib import Path
-import numpy as np
-import json
+from copy import deepcopy
+import math
 import torch
 import torch.nn as nn
-import joblib
+from tqdm.auto import tqdm
 
 
-from src.data.loader import data_loader, PROJECT_ROOT, Default_metadata, Default_items, Default_users
-
-
-def split_interactions(interactions, train_ratio=0.8, val_ratio=0.1):
-    """Split globally by time, keeping equal timestamps in the same partition.
-
-    The test fraction is the remainder. Sparse users/items may appear only in
-    held-out data; evaluate those separately from warm-start CF predictions.
-    """
-    if not (0 < train_ratio < 1 and 0 < val_ratio < 1
-            and train_ratio + val_ratio < 1):
-        raise ValueError("Ratios must be positive and sum to less than 1.")
-    
-    ordered = sorted(interactions, key=lambda row: row["timestamp"])
-    train_end = int(len(ordered) * train_ratio)
-    val_end = int(len(ordered) * (train_ratio + val_ratio))
-
-    # Move boundaries forward so one timestamp cannot leak across splits.
-    def boundary(index):
-        while 0 < index < len(ordered) and ordered[index - 1]["timestamp"] == ordered[index]["timestamp"]:
-            index += 1
-        return index
-
-    train_end, val_end = boundary(train_end), boundary(val_end)
-    train, validation, test = ordered[:train_end], ordered[train_end:val_end], ordered[val_end:]
-    if not train or not validation or not test:
-        raise ValueError("Not enough distinct timestamps/data for three nonempty splits.")
-    return train, validation, test
-
-
-def interaction_examples(rows):
-    """Convert prepared interaction records into the trainer's labeled tuples."""
-    return [(row["user_index"], row["item_index"], row["rating"]) for row in rows]
+from src.data.loader import load_cf_data, Default_items, Default_users
 
 
 class MatrixFactorisationTrainer(nn.Module):
-    def __init__(self, num_user, num_items, k=32):
+    def __init__(self, num_users, num_items, k_factor=32):
         super().__init__()
-        self.user_embedding = nn.Embedding(num_user, k)
-        self.item_embedding = nn.Embedding(num_items, k)
+        self.user_embedding = nn.Embedding(num_users, k_factor)
+        self.item_embedding = nn.Embedding(num_items, k_factor)
         self.num_items = num_items
-        self.k = k
+        self.k = k_factor
+
+        self.user_bias = nn.Embedding(num_users, 1)
+        self.item_bias = nn.Embedding(num_items, 1)
+
+        nn.init.normal_(self.user_embedding.weight, std=0.01)
+        nn.init.normal_(self.item_embedding.weight, std=0.01)
+
+        nn.init.zeros_(self.user_bias.weight)
+        nn.init.zeros_(self.item_bias.weight)
+
     def forward(self, user_indices, item_indices):
         user_vec = self.user_embedding(user_indices)
         item_vec = self.item_embedding(item_indices)
-        return (user_vec * item_vec).sum(dim=1)  # Dot product
+        interaction = (user_vec * item_vec).sum(dim=1)
+        return (interaction +
+                self.user_bias(user_indices).squeeze(-1) +
+                self.item_bias(item_indices).squeeze(-1)
+        )  # Dot product
 
-def train_model(train_loader, num_user, num_items, k=32, epochs=20, lr=0.001):
-    model = MatrixFactorisationTrainer(num_user, num_items, k)
+@torch.no_grad()
+def evaluate_metrics(model, data_loader):
+    """Compute rating prediction metrics, weighted by interaction count.
+
+    R-squared is undefined (NaN) for constant targets or fewer than two ratings.
+    Predictions are evaluated as returned by the model, without clipping.
+    """
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    squared_error = 0.0
+    absolute_error = 0.0
+    target_sum = 0.0
+    target_squared_sum = 0.0
+    count = 0
+    try:
+        for user_idx, item_idx, rating in data_loader:
+            user_idx = user_idx.to(device)
+            item_idx = item_idx.to(device)
+            rating = rating.to(device)
+            predictions = model(user_idx, item_idx)
+
+            targets = rating.double()
+            errors = predictions.double() - targets
+            squared_error += errors.square().sum().item()
+            absolute_error += errors.abs().sum().item()
+            target_sum += targets.sum().item()
+            target_squared_sum += targets.square().sum().item()
+            count += rating.numel()
+    finally:
+        model.train(was_training)
+    if count == 0:
+        raise ValueError("Cannot evaluate an empty dataset.")
+    mse = squared_error / count
+    total_variation = target_squared_sum - target_sum ** 2 / count
+    return {
+        "rmse": math.sqrt(mse),
+        "mae": absolute_error / count,
+        "mse": mse,
+        "r2": 1 - squared_error / total_variation
+        if count >= 2 and total_variation > 0 else float("nan"),
+        "count": count,
+    }
+
+
+def evaluate_rmse(model, data_loader):
+    """Return the validation metric used for checkpoint selection."""
+    return evaluate_metrics(model, data_loader)["rmse"]
+
+
+def train_model(train_loader, num_users, num_items, k_factor=32, epochs=20, lr=0.001,
+                validation_loader=None):
+    if epochs <= 0:
+        raise ValueError("epochs must be positive.")
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
+    model = MatrixFactorisationTrainer(
+        num_users = num_users,
+        num_items = num_items,
+        k_factor = k_factor)
+    model.to(device)
+
     optimizer = torch.optim.SGD(
-        model.parameters(), 
-        lr=lr)
+        model.parameters(),
+        lr=lr,
+        weight_decay=1e-4
+    )
     criterion = nn.MSELoss()
+    best_rmse = float("inf")
+    best_state = None
 
     for epoch in range(epochs):
-        for user_idx, item_idx, rating in train_loader:
-            user_idx = torch.tensor([user_idx])
-            item_idx = torch.tensor([item_idx])
-            rating = torch.tensor([rating], dtype=torch.float32)
+        total_loss = 0.0
+        examples_seen = 0
+        model.train()
+        with tqdm(train_loader, desc=f"Epoch {epoch + 1}/{epochs}", unit="batch") as progress:
+            for user_idx, item_idx, rating in progress:
+                user_idx = user_idx.to(device)
+                item_idx = item_idx.to(device)
+                rating = rating.to(device)
 
-            optimizer.zero_grad()
-            predicted = model.forward(user_idx, item_idx)
-            loss = criterion(predicted, rating)
-            loss.backward()
-            optimizer.step()
-            optimizer.zero_grad()
+                optimizer.zero_grad()
+
+                predicted = model(user_idx, item_idx)
+                loss = criterion(predicted, rating)
+
+                loss.backward()
+                optimizer.step()
+
+                batch_size = rating.numel()
+                total_loss += loss.item() * batch_size
+                examples_seen += batch_size
+                progress.set_postfix(mse=f"{total_loss / examples_seen:.4f}")
+                
+        if validation_loader is not None:
+            validation_rmse = evaluate_rmse(model, validation_loader)
+            if not math.isfinite(validation_rmse):
+                raise ValueError("Validation RMSE is not finite.")
+            tqdm.write(f"Epoch {epoch + 1}/{epochs}: validation RMSE={validation_rmse:.4f}")
+            if validation_rmse < best_rmse:
+                best_rmse = validation_rmse
+                best_state = deepcopy(model.state_dict())
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+        tqdm.write(f"Restored best model: validation RMSE={best_rmse:.4f}")
+    model.eval()
     return model
 
 def save_model(model, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), output/"matrix_factorization_model.pth") 
+    torch.save(model.state_dict(), output/"matrix_factorization_model.pth")
 
 def main() -> None:
     parser = ArgumentParser()
-    parser.add_argument('--input_items', type=str, default=Default_items,  
+    parser.add_argument('--input_items', type=str, default=Default_items,
                         help='Path to the input items file')
     parser.add_argument('--input_users', type=str, default=Default_users,
                         help='Path to the input users file')
@@ -90,34 +160,33 @@ def main() -> None:
                         help='Prepared interactions.jsonl (defaults to the input items directory)')
     parser.add_argument('--train_ratio', type=float, default=0.8)
     parser.add_argument('--val_ratio', type=float, default=0.1)
+    parser.add_argument('--batch_size', type=int, default=1024,
+                        help='Number of interactions per training/evaluation batch')
     args = parser.parse_args()
-    input_items_path = Path(args.input_items)
-    
-    if not input_items_path.exists():
-        print(f"Error: The specified input items file does not exist: {input_items_path}")
-        return
-    
-    interactions_path = args.input_interactions or input_items_path.with_name("interactions.jsonl")
-    def read_rows(path):
-        with Path(path).open(encoding="utf-8") as stream:
-            return [json.loads(line) for line in stream if line.strip()]
-
     try:
-        interactions = read_rows(interactions_path)
-        train, validation, test = split_interactions(interactions, args.train_ratio, args.val_ratio)
-        users = read_rows(args.input_users)
-        items = read_rows(input_items_path)
+        train_loader, validation_loader, test_loader, num_users, num_items = load_cf_data(
+            input_items=args.input_items,
+            input_users=args.input_users,
+            input_interactions=args.input_interactions,
+            train_ratio=args.train_ratio,
+            val_ratio=args.val_ratio,
+            batch_size=args.batch_size,
+        )
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
-    train_loader = interaction_examples(train)
-    validation_loader = interaction_examples(validation)
-    test_loader = interaction_examples(test)
-    print(f"Chronological split: {len(train_loader)} train, "
-          f"{len(validation_loader)} validation, {len(test_loader)} test")
+    print(f"Chronological split: {len(train_loader.dataset)} train, "
+          f"{len(validation_loader.dataset)} validation, {len(test_loader.dataset)} test")
+
     # Only the training partition contributes to gradient updates.
-    train_model(train_loader, max(row["user_index"] for row in users) + 1,
-                max(row["item_index"] for row in items) + 1)
+    model = train_model(train_loader, num_users, num_items, k_factor=32,
+                        validation_loader=validation_loader)
+    save_model(model, Path("artifacts/matrix_factorization"))
+    test_metrics = evaluate_metrics(model, test_loader)
+    print(f"Test metrics ({test_metrics['count']} ratings): "
+          f"RMSE={test_metrics['rmse']:.4f}, MAE={test_metrics['mae']:.4f}, "
+          f"MSE={test_metrics['mse']:.4f}, R²={test_metrics['r2']:.4f}")
     
+
 if __name__ == "__main__":
     main()

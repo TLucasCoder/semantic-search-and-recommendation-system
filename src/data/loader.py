@@ -3,7 +3,9 @@ from argparse import ArgumentParser
 from pathlib import Path
 import numpy as np
 import json
-
+import torch 
+from torch.utils.data import DataLoader, TensorDataset
+from tqdm.auto import tqdm
 '''
     Inputs:
     - CF interactions.jsonl: user/item indices, ratings, timestamps
@@ -63,11 +65,104 @@ def data_loader(source: Path) -> np.ndarray:
     data = []
     with open(source, 'r') as f:
         for line in f:
-            product = json.loads(line).get("parent_asin")
-            if isinstance(product, str) and product.strip():
-                data.append(product.strip())
+            entity = json.loads(line).get("parent_asin")
+            if isinstance(entity, str) and entity.strip():
+                data.append(entity.strip())
 
     return np.array(data)
 
 
 
+
+def split_interactions(interactions, train_ratio=0.8, val_ratio=0.1):
+    """Split globally by time, keeping equal timestamps in the same partition.
+
+    The test fraction is the remainder. Sparse users/items may appear only in
+    held-out data; evaluate those separately from warm-start CF predictions.
+    """
+    if not (0 < train_ratio < 1 and 0 < val_ratio < 1
+            and train_ratio + val_ratio < 1):
+        raise ValueError("Ratios must be positive and sum to less than 1.")
+
+    ordered = sorted(interactions, key=lambda row: row["timestamp"])
+    train_end = int(len(ordered) * train_ratio)
+    val_end = int(len(ordered) * (train_ratio + val_ratio))
+
+    # Move boundaries forward so one timestamp cannot leak across splits.
+    def boundary(index):
+        while 0 < index < len(ordered) and ordered[index - 1]["timestamp"] == ordered[index]["timestamp"]:
+            index += 1
+        return index
+
+    train_end, val_end = boundary(train_end), boundary(val_end)
+    train, validation, test = ordered[:train_end], ordered[train_end:val_end], ordered[val_end:]
+    if not train or not validation or not test:
+        raise ValueError("Not enough distinct timestamps/data for three nonempty splits.")
+    return train, validation, test
+
+
+def interaction_examples(rows):
+    """Convert prepared interaction records into the trainer's labeled tuples."""
+    return [(row["user_index"], row["item_index"], row["rating"]) for row in rows]
+
+
+def load_cf_data(
+    input_items: Path = Default_items,
+    input_users: Path = Default_users,
+    input_interactions: Path | None = None,
+    train_ratio: float = 0.8,
+    val_ratio: float = 0.1,
+    batch_size: int = 1024,
+):
+    """Read prepared MF data and return batched loaders and embedding sizes.
+
+    Interaction records default to interactions.jsonl beside the items file.
+    Embedding sizes cover all mapped indices, including held-out entities.
+    """
+    
+
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer.")
+
+    items_path = Path(input_items)
+    interactions_path = (
+        Path(input_interactions) if input_interactions is not None
+        else items_path.with_name("interactions.jsonl")
+    )
+
+    def read_rows(path):
+        path = Path(path)
+        rows = []
+        # Track bytes so percentages/ETA need no extra pass over the file.
+        with path.open("rb") as stream, tqdm(
+            total=path.stat().st_size, desc=f"Reading {path.name}",
+            unit="B", unit_scale=True, unit_divisor=1024,
+        ) as progress:
+            for line in stream:
+                if line.strip():
+                    rows.append(json.loads(line.decode("utf-8")))
+                progress.update(len(line))
+        return rows
+
+    interactions = read_rows(interactions_path)
+    tqdm.write("Sorting interactions and creating chronological splits...")
+    train, validation, test = split_interactions(interactions, train_ratio, val_ratio)
+    users = read_rows(input_users)
+    items = read_rows(items_path)
+
+    def make_loader(rows, name, shuffle=False):
+        tensors = []
+        fields = (("user_index", torch.long), ("item_index", torch.long),
+                  ("rating", torch.float32))
+        for field, dtype in tqdm(fields, desc=f"Building {name} tensors", unit="tensor"):
+            tensors.append(torch.tensor([row[field] for row in rows], dtype=dtype))
+        dataset = TensorDataset(*tensors)
+        return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
+
+    return (
+        make_loader(train, "training", shuffle=True),
+        make_loader(validation, "validation"),
+        make_loader(test, "test"),
+        max(row["user_index"] for row in users) + 1,
+        max(row["item_index"] for row in items) + 1,
+    )
