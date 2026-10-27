@@ -1,6 +1,7 @@
 from argparse import ArgumentParser
 from pathlib import Path
 from copy import deepcopy
+from itertools import product
 import math
 import json
 import torch
@@ -123,9 +124,11 @@ def evaluate_rmse(model, data_loader):
 
 
 def train_model(train_loader, num_users, num_items, k_factor=32, epochs=5, lr=0.001,
-                validation_loader=None):
+                validation_loader=None, weight_decay=1e-4):
     if epochs <= 0:
         raise ValueError("epochs must be positive.")
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("weight_decay must be finite and nonnegative.")
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
@@ -150,7 +153,7 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=5, lr=0.
     optimizer = torch.optim.Adam(
         model.parameters(),
         lr=lr,
-        weight_decay=1e-4
+        weight_decay=weight_decay
     )
     criterion = nn.MSELoss()
     best_rmse = float("inf")
@@ -200,8 +203,9 @@ def save_model(model, output: Path) -> None:
 
 def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epochs=5,
                 lr=(0.001, 0.003), validation_loader=None,
-                output=PROJECT_ROOT / "data/MF/hyperparameter", seed=42):
-    """Save validation results after each run; return the best (k, epochs, lr).
+                output=PROJECT_ROOT / "data/MF/hyperparameter", seed=42,
+                weight_decays=(0.0, 1e-4, 1e-3)):
+    """Save results; return the best (k, epochs, lr, weight_decay).
 
     results.json is a table of records ordered by ascending validation RMSE.
     Each run evaluates its best validation checkpoint, never the test set.
@@ -209,12 +213,15 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
     if validation_loader is None:
         raise ValueError("Grid search requires a validation loader.")
     k_factors, lr = tuple(k_factors), tuple(lr)
-    if not k_factors or not lr:
-        raise ValueError("k_factors and lr must contain at least one value.")
+    weight_decays = tuple(weight_decays)
+    if not k_factors or not lr or not weight_decays:
+        raise ValueError("k_factors, lr and weight_decays must contain at least one value.")
     if epochs <= 0 or any(k <= 0 for k in k_factors):
         raise ValueError("epochs and k_factors must be positive.")
     if any(not math.isfinite(value) or value <= 0 for value in lr):
         raise ValueError("Learning rates must be finite and positive.")
+    if any(not math.isfinite(value) or value < 0 for value in weight_decays):
+        raise ValueError("Weight decays must be finite and nonnegative.")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     results = []
@@ -222,11 +229,12 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
     best_params = None
 
     for k_factor in k_factors:
-        for lr_val in lr:
+        for lr_val, decay in product(lr, weight_decays):
             # Reset initialization and default DataLoader shuffle randomness.
             torch.manual_seed(seed)
             trained_model = train_model(train_loader, num_users, num_items, k_factor=k_factor,
-                                        epochs=epochs, lr=lr_val, validation_loader=validation_loader)
+                                        epochs=epochs, lr=lr_val, validation_loader=validation_loader,
+                                        weight_decay=decay)
             metrics = evaluate_metrics(trained_model, validation_loader)
             validation_rmse = metrics["rmse"]
             if not math.isfinite(validation_rmse):
@@ -235,7 +243,7 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
                 "k_factor": k_factor, 
                 "epochs": epochs, 
                 "lr": lr_val,
-                "weight_decay": 1e-4, 
+                "weight_decay": decay,
                 "seed": seed,
                 **{f"validation_{name}": value if math.isfinite(value) else None
                    for name, value in metrics.items()},
@@ -248,7 +256,7 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
             temporary.replace(output / "results.json")
             if validation_rmse < best_rmse:
                 best_rmse = validation_rmse
-                best_params = (k_factor, epochs, lr_val)
+                best_params = (k_factor, epochs, lr_val, decay)
             del trained_model
 
     tqdm.write(f"Best parameters: {best_params}; validation RMSE={best_rmse:.4f}")

@@ -6,12 +6,9 @@ import json
 import math
 import time
 from pathlib import Path
-
-import joblib
 import numpy as np
-from scipy.sparse import load_npz
-
 from src.data.loader import PROJECT_ROOT
+from src.model.tfidf_inference import TFIDFSearch
 
 
 def ranking_metrics(ranked_ids, relevance, k):
@@ -38,15 +35,9 @@ def ranking_metrics(ranked_ids, relevance, k):
 def evaluate(model_dir, queries_path=None, k=10, limit=200, seed=42):
     if k < 1 or limit < 1:
         raise ValueError("k and limit must be positive.")
-    vectorizer = joblib.load(model_dir / "vectorizer.joblib")
-    matrix = load_npz(model_dir / "item_matrix.npz")
-    catalogue = joblib.load(model_dir / "catalogue.joblib")
-    ids, metadata = catalogue["item_ids"], catalogue["metadata"]
-    if (matrix.shape != (len(ids), len(vectorizer.vocabulary_))
-            or len(metadata) != len(ids) or len(set(ids)) != len(ids)):
-        raise ValueError("Model, matrix and catalogue dimensions/IDs do not align.")
-    if vectorizer.norm != "l2":
-        raise ValueError("Dot-product scoring requires L2-normalized vectors.")
+    model_dir = Path(model_dir)
+    model = TFIDFSearch(model_dir)
+    ids, metadata = model.item_ids, model.metadata
     known_ids = set(ids)
     if queries_path:
         queries = [json.loads(line) for line in 
@@ -74,24 +65,20 @@ def evaluate(model_dir, queries_path=None, k=10, limit=200, seed=42):
             raise ValueError(f"Invalid relevance labels for {qid}: use known IDs and grades 0-3, with a positive.")
 
     # Warm encoding, multiplication and ranking before recording query latency.
-    warm = (matrix @ vectorizer.transform([queries[0]["query"]]).T).toarray().ravel()
-    np.argsort(-warm, kind="stable")
+    model.search(queries[0]["query"], k=k)
     rows, latencies = [], []
     for query in queries:
         started = time.perf_counter()
-        query_vector = vectorizer.transform([query["query"]])
-        scores = (matrix @ query_vector.T).toarray().ravel()
-        # Exclude zero matches; ties retain catalogue row order deterministically.
-        ranked = [int(i) for i in np.argsort(-scores, kind="stable") if scores[i] > 0][:k]
+        results = model.search(query["query"], k=k)
         latencies.append((time.perf_counter() - started) * 1000)
-        ranked_ids = [ids[i] for i in ranked]
+        ranked_ids = [result["parent_asin"] for result in results]
         rows.append({**query, "metrics": ranking_metrics(ranked_ids, query["relevance"], k),
-                     "zero_vector": query_vector.nnz == 0,
-                     "results": [{"item_id": ids[i], "score": float(scores[i]),
-                                  "title": metadata[i].get("title", "")} for i in ranked]})
+                     "zero_vector": model.vectorizer.transform([query["query"]]).nnz == 0,
+                     "results": [{"item_id": result["parent_asin"], "score": result["score"],
+                                  "title": result["title"]} for result in results]})
     summary = {
         "mode": mode, "queries": len(rows), "k": k, "seed": seed,
-        "products": matrix.shape[0], "terms": matrix.shape[1],
+        "products": model.matrix.shape[0], "terms": model.matrix.shape[1],
         "metrics": {name: float(np.mean([row["metrics"][name] for row in rows])) for name in rows[0]["metrics"]},
         "zero_vector_queries": sum(row["zero_vector"] for row in rows),
         "no_result_queries": sum(not row["results"] for row in rows),
