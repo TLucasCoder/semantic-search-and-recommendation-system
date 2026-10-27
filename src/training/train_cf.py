@@ -2,12 +2,13 @@ from argparse import ArgumentParser
 from pathlib import Path
 from copy import deepcopy
 import math
+import json
 import torch
 import torch.nn as nn
 from tqdm.auto import tqdm
 
 
-from src.data.loader import load_cf_data, Default_items, Default_users
+from src.data.loader import load_cf_data, Default_items, Default_users, PROJECT_ROOT
 
 
 class MatrixFactorisationTrainer(nn.Module):
@@ -121,7 +122,7 @@ def evaluate_rmse(model, data_loader):
     return evaluate_metrics(model, data_loader)["rmse"]
 
 
-def train_model(train_loader, num_users, num_items, k_factor=32, epochs=20, lr=0.001,
+def train_model(train_loader, num_users, num_items, k_factor=32, epochs=5, lr=0.001,
                 validation_loader=None):
     if epochs <= 0:
         raise ValueError("epochs must be positive.")
@@ -197,6 +198,63 @@ def save_model(model, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), output/"matrix_factorization_model.pth")
 
+def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epochs=5,
+                lr=(0.001, 0.003), validation_loader=None,
+                output=PROJECT_ROOT / "data/MF/hyperparameter", seed=42):
+    """Save validation results after each run; return the best (k, epochs, lr).
+
+    results.json is a table of records ordered by ascending validation RMSE.
+    Each run evaluates its best validation checkpoint, never the test set.
+    """
+    if validation_loader is None:
+        raise ValueError("Grid search requires a validation loader.")
+    k_factors, lr = tuple(k_factors), tuple(lr)
+    if not k_factors or not lr:
+        raise ValueError("k_factors and lr must contain at least one value.")
+    if epochs <= 0 or any(k <= 0 for k in k_factors):
+        raise ValueError("epochs and k_factors must be positive.")
+    if any(not math.isfinite(value) or value <= 0 for value in lr):
+        raise ValueError("Learning rates must be finite and positive.")
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    results = []
+    best_rmse = float("inf")
+    best_params = None
+
+    for k_factor in k_factors:
+        for lr_val in lr:
+            # Reset initialization and default DataLoader shuffle randomness.
+            torch.manual_seed(seed)
+            trained_model = train_model(train_loader, num_users, num_items, k_factor=k_factor,
+                                        epochs=epochs, lr=lr_val, validation_loader=validation_loader)
+            metrics = evaluate_metrics(trained_model, validation_loader)
+            validation_rmse = metrics["rmse"]
+            if not math.isfinite(validation_rmse):
+                raise ValueError("Validation RMSE is not finite.")
+            results.append({
+                "k_factor": k_factor, 
+                "epochs": epochs, 
+                "lr": lr_val,
+                "weight_decay": 1e-4, 
+                "seed": seed,
+                **{f"validation_{name}": value if math.isfinite(value) else None
+                   for name, value in metrics.items()},
+            })
+            results.sort(key=lambda row: row["validation_rmse"])
+            # Replace atomically so an interrupted write preserves the prior table.
+            temporary = output / "results.json.tmp"
+            temporary.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n",
+                                 encoding="utf-8")
+            temporary.replace(output / "results.json")
+            if validation_rmse < best_rmse:
+                best_rmse = validation_rmse
+                best_params = (k_factor, epochs, lr_val)
+            del trained_model
+
+    tqdm.write(f"Best parameters: {best_params}; validation RMSE={best_rmse:.4f}")
+    tqdm.write(f"Results saved to {output / 'results.json'}")
+    return best_params
+
 def main() -> None:
     parser = ArgumentParser()
     parser.add_argument('--input_items', type=str, default=Default_items,
@@ -209,6 +267,9 @@ def main() -> None:
     parser.add_argument('--val_ratio', type=float, default=0.1)
     parser.add_argument('--batch_size', type=int, default=1024,
                         help='Number of interactions per training/evaluation batch')
+    parser.add_argument('--grid_search', action='store_true',
+                        help='Save a validation hyperparameter results table and exit')
+    parser.add_argument('--epochs', type=int, default=5)
     args = parser.parse_args()
     try:
         train_loader, validation_loader, test_loader, num_users, num_items = load_cf_data(
@@ -226,8 +287,15 @@ def main() -> None:
           f"{len(validation_loader.dataset)} validation, {len(test_loader.dataset)} test")
 
     # Only the training partition contributes to gradient updates.
+    if args.grid_search:
+        grid_search(train_loader, num_users, num_items, epochs=args.epochs,
+                    validation_loader=validation_loader)
+        return
+
     model = train_model(train_loader, num_users, num_items, k_factor=32,
-                        validation_loader=validation_loader)
+                        epochs=args.epochs, validation_loader=validation_loader)
+
+    
     save_model(model, Path("artifacts/matrix_factorization"))
     test_metrics = evaluate_metrics(model, test_loader, report_groups=True)
     for label, metrics in (("All test interactions", test_metrics),
