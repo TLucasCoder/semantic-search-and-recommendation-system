@@ -30,5 +30,21 @@
     "validation_prediction_min": 1.6709816455841064,
     "validation_prediction_max": 4.929821491241455,
     "validation_baseline_rmse": 1.4851998887418203
+  },
+  {
+    "k_factor": 16,
+    "epochs": 10,
+    "lr": 0.001,
+    "weight_decay": 0.001,
+    "seed": 42,
+    "validation_count": 1050704,
+    "validation_mse": 2.13514634756737,
+    "validation_rmse": 1.4612139978686798,
+    "validation_mae": 1.115856827121823,
+    "validation_r2": 0.012788328057680709,
+    "validation_prediction_mean": 4.2929545709731896,
+    "validation_prediction_min": 3.1630682945251465,
+    "validation_prediction_max": 4.694438457489014,
+    "validation_baseline_rmse": 1.4851998887418203
   }
 ]
