@@ -41,6 +41,22 @@ class MatrixFactorisationTrainer(nn.Module):
                 self.item_bias(item_indices).squeeze(-1)
         )  # Dot product
 
+    @torch.inference_mode()
+    def recommend_indices(self, user_index, k=10, exclude_items=()):
+        """Rank trained items, with item-bias fallback for untrained users."""
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise ValueError("k must be a positive integer.")
+        scores = self.item_bias.weight[:, 0] + self.global_mean
+        if user_index is not None and self.seen_users[user_index].item():
+            scores = scores + self.item_embedding.weight @ self.user_embedding.weight[user_index]
+            scores += self.user_bias.weight[user_index, 0]
+        eligible = self.seen_items.clone()
+        eligible[list(exclude_items)] = False
+        indices = torch.where(eligible & torch.isfinite(scores))[0]
+        order = torch.argsort(scores[indices], descending=True, stable=True)[:k]
+        ranked = indices[order]
+        return ranked.tolist(), scores[ranked].tolist()
+
 class RatingMetrics:
     """Accumulate metrics without retaining all predictions in memory."""
 
@@ -124,11 +140,19 @@ def evaluate_rmse(model, data_loader):
 
 
 def train_model(train_loader, num_users, num_items, k_factor=32, epochs=10, lr=0.001,
-                validation_loader=None, weight_decay=1e-4):
+                validation_loader=None, weight_decay=1e-5, seed=42, ranking_k=10,
+                relevance_threshold=4.0, output=None, data_metadata=None):
     if epochs <= 0:
         raise ValueError("epochs must be positive.")
     if not math.isfinite(weight_decay) or weight_decay < 0:
         raise ValueError("weight_decay must be finite and nonnegative.")
+    if not math.isfinite(lr) or lr <= 0:
+        raise ValueError("lr must be finite and positive.")
+    if isinstance(ranking_k, bool) or not isinstance(ranking_k, int) or ranking_k < 1:
+        raise ValueError("ranking_k must be a positive integer.")
+    if not math.isfinite(relevance_threshold) or not 1 <= relevance_threshold <= 5:
+        raise ValueError("relevance_threshold must be between 1 and 5.")
+    torch.manual_seed(seed)
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
@@ -158,6 +182,18 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=10, lr=0
     criterion = nn.MSELoss()
     best_rmse = float("inf")
     best_state = None
+    model.training_metadata = {
+        "model": "matrix_factorisation", "optimizer": "Adam", "loss": "MSELoss",
+        "epochs": epochs, "k_factor": k_factor, "lr": lr, "weight_decay": weight_decay,
+        "optimizer_betas": list(optimizer.defaults["betas"]), "optimizer_eps": optimizer.defaults["eps"],
+        "seed": seed, "batch_size": train_loader.batch_size,
+        "validation_batch_size": validation_loader.batch_size if validation_loader is not None else None,
+        "num_users": num_users, "num_items": num_items,
+        "device": str(device), "torch_version": str(torch.__version__),
+        "ranking_k": ranking_k, "relevance_threshold": relevance_threshold,
+        "selection_metric": "validation_rmse", "selection_mode": "min",
+        "best_epoch": None, "best_validation_rmse": None, "history": [],
+    }
 
     for epoch in range(epochs):
         total_loss = 0.0
@@ -182,32 +218,61 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=10, lr=0
                 examples_seen += batch_size
                 progress.set_postfix(mse=f"{total_loss / examples_seen:.4f}")
                 
+        epoch_metrics = {"epoch": epoch + 1, "train_mse": total_loss / examples_seen}
         if validation_loader is not None:
+            from src.evaluation.evalaute_cf import evaluate
+
             validation_rmse = evaluate_rmse(model, validation_loader)
             if not math.isfinite(validation_rmse):
                 raise ValueError("Validation RMSE is not finite.")
-            tqdm.write(f"Epoch {epoch + 1}/{epochs}: validation RMSE={validation_rmse:.4f}")
-            if validation_rmse < best_rmse:
-                best_rmse = validation_rmse
-                best_state = deepcopy(model.state_dict())
+            was_training = model.training
+            model.eval()
+            try:
+                ranking = evaluate(model, train_loader, (), validation_loader,
+                                   ranking_k, relevance_threshold)
+            finally:
+                model.train(was_training)
+            epoch_metrics.update(
+                validation_rmse=validation_rmse,
+                validation_recommendations={name: value for name, value in ranking.items()
+                                            if name not in ("protocol", "diagnostics")})
+            tqdm.write(f"Epoch {epoch + 1}/{epochs}: validation RMSE={validation_rmse:.4f}; "
+                       f"recommendation metrics={ranking['metrics']} ({ranking['users']} users)")
+        model.training_metadata["history"].append(epoch_metrics)
+        if validation_loader is not None and validation_rmse < best_rmse:
+            best_rmse = validation_rmse
+            best_state = deepcopy(model.state_dict())
+            model.training_metadata.update(best_epoch=epoch + 1, best_validation_rmse=best_rmse)
+            if output is not None:
+                save_model(model, Path(output), data_metadata)
 
     if best_state is not None:
         model.load_state_dict(best_state)
         tqdm.write(f"Restored best model: validation RMSE={best_rmse:.4f}")
     model.eval()
+    if output is not None:
+        save_model(model, Path(output), data_metadata)
     return model
 
 def save_model(model, output: Path, data_metadata=None) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    checkpoint = model.state_dict() if data_metadata is None else {
-        "state_dict": model.state_dict(), "data": data_metadata,
+    training = getattr(model, "training_metadata", {})
+    checkpoint = model.state_dict() if data_metadata is None and not training else {
+        "state_dict": model.state_dict(), "data": data_metadata, "training": training,
     }
-    torch.save(checkpoint, output/"matrix_factorization_model.pth")
+    temporary = output / "matrix_factorization_model.pth.tmp"
+    torch.save(checkpoint, temporary)
+    json_temporary = output / "matrix_factorization_model.json.tmp"
+    json_temporary.write_text(json.dumps({**training, "data": data_metadata}, indent=2,
+                                         allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(output / "matrix_factorization_model.pth")
+    json_temporary.replace(output / "matrix_factorization_model.json")
 
 def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epochs=10,
                 lr=(0.001, 0.003), validation_loader=None,
                 output=PROJECT_ROOT / "data/MF/hyperparameter", seed=42,
-                weight_decays=(0.0, 1e-4, 1e-3)):
+                weight_decays=(0.0, 1e-4, 1e-3), ranking_k=10,
+                relevance_threshold=4.0, data_metadata=None):
     """Save results; return the best (k, epochs, lr, weight_decay).
 
     results.json is a table of records ordered by ascending validation RMSE.
@@ -233,11 +298,10 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
 
     for k_factor in k_factors:
         for lr_val, decay in product(lr, weight_decays):
-            # Reset initialization and default DataLoader shuffle randomness.
-            torch.manual_seed(seed)
             trained_model = train_model(train_loader, num_users, num_items, k_factor=k_factor,
                                         epochs=epochs, lr=lr_val, validation_loader=validation_loader,
-                                        weight_decay=decay)
+                                        weight_decay=decay, seed=seed, ranking_k=ranking_k,
+                                        relevance_threshold=relevance_threshold)
             metrics = evaluate_metrics(trained_model, validation_loader)
             validation_rmse = metrics["rmse"]
             if not math.isfinite(validation_rmse):
@@ -248,6 +312,7 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
                 "lr": lr_val,
                 "weight_decay": decay,
                 "seed": seed,
+                "best_epoch": trained_model.training_metadata["best_epoch"],
                 **{f"validation_{name}": value if math.isfinite(value) else None
                    for name, value in metrics.items()},
             })
@@ -260,6 +325,7 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
             if validation_rmse < best_rmse:
                 best_rmse = validation_rmse
                 best_params = (k_factor, epochs, lr_val, decay)
+                save_model(trained_model, output, data_metadata)
             del trained_model
 
     tqdm.write(f"Best parameters: {best_params}; validation RMSE={best_rmse:.4f}")
@@ -281,6 +347,12 @@ def main() -> None:
     parser.add_argument('--grid_search', action='store_true',
                         help='Save a validation hyperparameter results table and exit')
     parser.add_argument('--epochs', type=int, default=5)
+    parser.add_argument('--k_factor', type=int, default=32)
+    parser.add_argument('--lr', type=float, default=0.001)
+    parser.add_argument('--weight_decay', type=float, default=1e-5)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--ranking_k', type=int, default=10)
+    parser.add_argument('--relevance_threshold', type=float, default=4.0)
     parser.add_argument('--output', type=Path, default=PROJECT_ROOT / "artifacts/matrix_factorization")
     parser.add_argument('--split_path', type=Path,
                         help='Save partitions here (default: <output>/split.pt)')
@@ -312,14 +384,16 @@ def main() -> None:
     # Only the training partition contributes to gradient updates.
     if args.grid_search:
         grid_search(train_loader, num_users, num_items, epochs=args.epochs,
-                    validation_loader=validation_loader)
+                    validation_loader=validation_loader, output=args.output, seed=args.seed,
+                    ranking_k=args.ranking_k, relevance_threshold=args.relevance_threshold,
+                    data_metadata=data_metadata)
         return
 
-    model = train_model(train_loader, num_users, num_items, k_factor=32,
-                        epochs=args.epochs, validation_loader=validation_loader)
-
-    
-    save_model(model, args.output, data_metadata)
+    model = train_model(train_loader, num_users, num_items, k_factor=args.k_factor,
+                        epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
+                        validation_loader=validation_loader, seed=args.seed,
+                        ranking_k=args.ranking_k, relevance_threshold=args.relevance_threshold,
+                        output=args.output, data_metadata=data_metadata)
     test_metrics = evaluate_metrics(model, test_loader, report_groups=True)
     for label, metrics in (("All test interactions", test_metrics),
                            ("Warm: user and item seen in training", test_metrics["warm"]),

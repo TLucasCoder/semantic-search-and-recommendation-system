@@ -120,6 +120,18 @@ class SavedCFSplitTests(unittest.TestCase):
         self.assertTrue(self.split.exists())
         self.assertFalse(self.checkpoint.exists())
 
+    def test_training_cli_records_supplied_hyperparameters_and_split_identity(self):
+        args = [*self.train_args(), "--lr", "0.02", "--k_factor", "2", "--weight_decay", "0.001",
+                "--seed", "7", "--ranking_k", "2", "--relevance_threshold", "3.5"]
+        with patch("sys.argv", args), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            train_main()
+        metadata = json.loads(self.checkpoint.with_suffix(".json").read_text(encoding="utf-8"))
+        for key, value in {"epochs": 1, "best_epoch": 1, "lr": 0.02, "k_factor": 2,
+                           "weight_decay": 0.001, "seed": 7, "batch_size": 4,
+                           "ranking_k": 2, "relevance_threshold": 3.5}.items():
+            self.assertEqual(metadata[key], value)
+        self.assertEqual(metadata["data"]["split_sha256"], file_sha256(self.split))
+
 
 if __name__ == "__main__":
     unittest.main()

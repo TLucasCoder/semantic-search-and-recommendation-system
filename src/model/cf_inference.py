@@ -76,20 +76,8 @@ class CFRecommender:
 
         Unknown or untrained users fall back to global mean plus item bias.
         """
-        if type(k) is not int or k < 1:
-            raise ValueError("k must be a positive integer.")
-        scores = self.model.item_bias.weight[:, 0] + self.model.global_mean
-        user = self._warm_user(user_id)
-        if user is not None:
-            scores = scores + self.model.item_embedding.weight @ self.model.user_embedding.weight[user]
-            scores += self.model.user_bias.weight[user, 0]
-        eligible = self.model.seen_items.clone()
         excluded = [self.items[item] for item in exclude_items if item in self.items]
-        eligible[excluded] = False
-        indices = torch.where(eligible & torch.isfinite(scores))[0]
-        order = torch.argsort(scores[indices], descending=True, stable=True)[:k]
-        ranked = indices[order].tolist()
-        values = scores[indices[order]].tolist()
+        ranked, values = self.model.recommend_indices(self._warm_user(user_id), k, excluded)
         
         return [{"parent_asin": self.item_ids[index], "score": value}
                 for index, value in zip(ranked, values)]

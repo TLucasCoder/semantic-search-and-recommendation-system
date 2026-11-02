@@ -15,6 +15,26 @@ loader defaults. `--split_path` selects where training saves the split. Add
 `--prepare_split_only` to save it without training or creating a checkpoint.
 Training creates the split once per run; subsequent evaluations reuse it.
 
+Each epoch evaluates validation rating RMSE and recommendation metrics
+(NDCG, recall, precision and hit rate), including popularity and history groups.
+Recommendation targets are validation ratings; only training history is excluded.
+The test partition is never used for epoch or hyperparameter selection.
+
+The **lowest validation RMSE** selects the checkpoint. Ranking metrics are
+diagnostics and do not override RMSE selection. A better checkpoint is saved
+immediately, and its weights are restored at the end of training.
+
+`matrix_factorization_model.json` is saved alongside the model. It records
+requested `epochs`, selected `best_epoch`, `best_validation_rmse`, learning rate
+(`lr`), weight decay, factors, batch sizes, seed, Adam settings, ranking cutoff,
+relevance threshold, environment, data identity and per-epoch metric history.
+The final history includes epochs after the selected checkpoint. Grid search
+saves its overall best model and matching JSON, plus the results table.
+
+```powershell
+python -m src.training.train_cf --epochs 10 --lr 0.001 --k_factor 32 --weight_decay 0.00001 --seed 42 --ranking_k 10 --relevance_threshold 4 --output artifacts/matrix_factorization_verified
+```
+
 Evaluation verifies both mapping fingerprints and the saved split fingerprint.
 `--input_users`, `--input_items` and `--split_path` can override recorded paths
 when files move, provided their contents match. Changing evaluation batch size
