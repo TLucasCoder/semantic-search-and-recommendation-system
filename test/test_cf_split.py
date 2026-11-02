@@ -34,11 +34,12 @@ class SavedCFSplitTests(unittest.TestCase):
         }) + "\n" for t, (u, i, r) in enumerate(pairs)), encoding="utf-8")
         self.split = self.root / "run" / "split.pt"
         self.checkpoint = self.split.parent / "matrix_factorization_model.pth"
+        self.enterContext(patch.dict("src.training.train_cf.TRAINING_CONFIG", {"epochs": 1}))
+        self.enterContext(patch("src.training.train_cf.BATCH_SIZE", 4))
 
     def train_args(self):
         return ["train_cf", "--input_users", str(self.users), "--input_items", str(self.items),
-                "--input_interactions", str(self.interactions), "--output", str(self.split.parent),
-                "--batch_size", "4", "--epochs", "1"]
+                "--input_interactions", str(self.interactions), "--output", str(self.split.parent)]
 
     def train(self):
         with patch("sys.argv", self.train_args()), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
@@ -120,10 +121,11 @@ class SavedCFSplitTests(unittest.TestCase):
         self.assertTrue(self.split.exists())
         self.assertFalse(self.checkpoint.exists())
 
-    def test_training_cli_records_supplied_hyperparameters_and_split_identity(self):
-        args = [*self.train_args(), "--lr", "0.02", "--k_factor", "2", "--weight_decay", "0.001",
-                "--seed", "7", "--ranking_k", "2", "--relevance_threshold", "3.5"]
-        with patch("sys.argv", args), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+    def test_training_records_code_settings_and_split_identity(self):
+        settings = {"lr": 0.02, "k_factor": 2, "weight_decay": 0.001, "seed": 7,
+                    "ranking_k": 2, "relevance_threshold": 3.5}
+        with patch("sys.argv", self.train_args()), redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
+                patch.dict("src.training.train_cf.TRAINING_CONFIG", settings):
             train_main()
         metadata = json.loads(self.checkpoint.with_suffix(".json").read_text(encoding="utf-8"))
         for key, value in {"epochs": 1, "best_epoch": 1, "lr": 0.02, "k_factor": 2,

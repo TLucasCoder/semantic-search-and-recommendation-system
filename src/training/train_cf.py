@@ -1,7 +1,8 @@
 from argparse import ArgumentParser
+from collections import Counter, defaultdict
 from pathlib import Path
 from copy import deepcopy
-from itertools import product
+from itertools import islice, product
 import math
 import json
 import torch
@@ -10,6 +11,27 @@ from tqdm.auto import tqdm
 
 
 from src.data.loader import load_cf_data, save_cf_split, Default_items, Default_users, PROJECT_ROOT
+
+
+# Edit these settings before running: python -m src.training.train_cf
+TRAINING_CONFIG = {
+    "epochs": 15,
+    "k_factor": 32,
+    "lr": 0.001,
+    "weight_decay": 1e-5,
+    "seed": 42,
+    "ranking_k": 10,
+    "relevance_threshold": 4.0,
+}
+BATCH_SIZE = 1024
+TRAIN_RATIO = 0.8
+VAL_RATIO = 0.1
+
+GRID_SEARCH_CONFIG = {
+    "k_factors": (16, 32, 64),
+    "lr": (0.001, 0.003),
+    "weight_decays": (0.0, 1e-4, 1e-3),
+}
 
 
 class MatrixFactorisationTrainer(nn.Module):
@@ -102,16 +124,105 @@ class RatingMetrics:
 
 
 @torch.no_grad()
-def evaluate_metrics(model, data_loader, report_groups=False):
+def _recommendation_metrics(model, train_loader, positives, k, threshold):
+    """Validate recommendations against held-out likes, excluding training history."""
+    history = defaultdict(set)
+    popularity, training_counts = Counter(), Counter()
+    for users, items, _ in train_loader:
+        popularity.update(items.tolist())
+        training_counts.update(users.tolist())
+        for user, item in zip(users.tolist(), items.tolist()):
+            history[user].add(item)
+
+    trained_items = model.seen_items.tolist()
+    warm_users = model.seen_users.tolist()
+    popular_items = sorted((i for i, seen in enumerate(trained_items) if seen),
+                           key=lambda i: (-popularity[i], i))
+    totals = {name: defaultdict(Counter) for name in ("cf", "popularity")}
+    counts, coverage = Counter(), defaultdict(Counter)
+    discounts = [1 / math.log2(rank + 2) for rank in range(k)]
+
+    def accumulate(rankings, relevant, eligible, groups):
+        for group in groups:
+            counts[group] += 1
+            coverage[group].update(relevant_items=len(relevant),
+                                   recommendable_relevant_items=len(eligible),
+                                   recall_ceiling=min(k, len(eligible)) / len(relevant))
+        for name, ranked in rankings.items():
+            hits = [item in relevant for item in ranked[:k]]
+            metrics = {
+                f"ndcg@{k}": sum(hit * d for hit, d in zip(hits, discounts)) /
+                              sum(discounts[:min(k, len(relevant))]),
+                f"recall@{k}": sum(hits) / len(relevant),
+                f"precision@{k}": sum(hits) / k,
+                f"hit_rate@{k}": float(any(hits)),
+            }
+            for group in groups:
+                totals[name][group].update(metrics)
+
+    for user, items in positives.items():
+        relevant = items - history[user]
+        if not relevant:
+            continue
+        eligible = {item for item in relevant if trained_items[item]}
+        ranked, _ = model.recommend_indices(user, k, history[user])
+        popular = list(islice((item for item in popular_items if item not in history[user]), k))
+        rankings = {"cf": ranked, "popularity": popular}
+        count = training_counts[user]
+        bucket = "0" if count == 0 else "1" if count == 1 else "2-4" if count < 5 else "5+"
+        groups = ("all", "warm_users" if warm_users[user] else "cold_users", f"history_{bucket}")
+        accumulate(rankings, relevant, eligible, groups)
+        if warm_users[user] and eligible:
+            accumulate(rankings, eligible, eligible, ("warm_users_warm_items",))
+
+    def summary(name, group):
+        count, covered = counts[group], coverage[group]
+        relevant = covered["relevant_items"]
+        return {
+            "users": count,
+            "metrics": {key: value / count for key, value in totals[name][group].items()} if count else None,
+            "coverage": {
+                "relevant_items": relevant,
+                "recommendable_relevant_items": covered["recommendable_relevant_items"],
+                "recommendable_relevant_fraction": covered["recommendable_relevant_items"] / relevant
+                                                  if relevant else None,
+                f"catalogue_recall_ceiling@{k}": covered["recall_ceiling"] / count if count else None,
+            },
+        }
+
+    def model_summary(name):
+        return {
+            **summary(name, "all"),
+            **{group: summary(name, group) for group in
+               ("warm_users", "cold_users", "warm_users_warm_items")},
+            "by_training_history": {bucket: summary(name, f"history_{bucket}")
+                                    for bucket in ("0", "1", "2-4", "5+")},
+        }
+
+    return {"k": k, "relevance_threshold": threshold, **model_summary("cf"),
+            "popularity": model_summary("popularity")}
+
+
+@torch.no_grad()
+def evaluate_metrics(model, data_loader, report_groups=False, train_loader=None,
+                     ranking_k=10, relevance_threshold=4.0):
     """Evaluate raw ratings; warm means both user and item occurred in training.
 
     R2 is NaN for constant targets or fewer than two observations. Cold scores
     use the model's raw predictions, including embeddings unseen in training.
+    Passing train_loader also adds recommendation metrics using only training
+    history. Both rating and ranking validation run without gradients.
     """
+    if train_loader is not None:
+        if isinstance(ranking_k, bool) or not isinstance(ranking_k, int) or ranking_k < 1:
+            raise ValueError("ranking_k must be a positive integer.")
+        if not math.isfinite(relevance_threshold) or not 1 <= relevance_threshold <= 5:
+            raise ValueError("relevance_threshold must be between 1 and 5.")
     device = next(model.parameters()).device
     baseline = model.global_mean.item()
     overall = RatingMetrics(baseline)
     warm, cold = RatingMetrics(baseline), RatingMetrics(baseline)
+    positives = defaultdict(set)
     was_training = model.training
     model.eval()
     try:
@@ -124,14 +235,21 @@ def evaluate_metrics(model, data_loader, report_groups=False):
                 mask = model.seen_users[user_idx] & model.seen_items[item_idx]
                 warm.update(predictions[mask], rating[mask])
                 cold.update(predictions[~mask], rating[~mask])
+            if train_loader is not None:
+                for user, item, value in zip(user_idx.tolist(), item_idx.tolist(), rating.tolist()):
+                    if value >= relevance_threshold:
+                        positives[user].add(item)
+        if not overall.count:
+            raise ValueError("Cannot evaluate an empty dataset.")
+        result = overall.result()
+        if report_groups:
+            result.update(warm=warm.result(), cold=cold.result())
+        if train_loader is not None:
+            result["recommendations"] = _recommendation_metrics(
+                model, train_loader, positives, ranking_k, relevance_threshold)
+        return result
     finally:
         model.train(was_training)
-    if not overall.count:
-        raise ValueError("Cannot evaluate an empty dataset.")
-    result = overall.result()
-    if report_groups:
-        result.update(warm=warm.result(), cold=cold.result())
-    return result
 
 
 def evaluate_rmse(model, data_loader):
@@ -139,7 +257,7 @@ def evaluate_rmse(model, data_loader):
     return evaluate_metrics(model, data_loader)["rmse"]
 
 
-def train_model(train_loader, num_users, num_items, k_factor=32, epochs=10, lr=0.001,
+def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0.001,
                 validation_loader=None, weight_decay=1e-5, seed=42, ranking_k=10,
                 relevance_threshold=4.0, output=None, data_metadata=None):
     if epochs <= 0:
@@ -220,22 +338,15 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=10, lr=0
                 
         epoch_metrics = {"epoch": epoch + 1, "train_mse": total_loss / examples_seen}
         if validation_loader is not None:
-            from src.evaluation.evalaute_cf import evaluate
-
-            validation_rmse = evaluate_rmse(model, validation_loader)
+            validation = evaluate_metrics(model, validation_loader, train_loader=train_loader,
+                                          ranking_k=ranking_k, relevance_threshold=relevance_threshold)
+            validation_rmse = validation["rmse"]
             if not math.isfinite(validation_rmse):
                 raise ValueError("Validation RMSE is not finite.")
-            was_training = model.training
-            model.eval()
-            try:
-                ranking = evaluate(model, train_loader, (), validation_loader,
-                                   ranking_k, relevance_threshold)
-            finally:
-                model.train(was_training)
+            ranking = validation["recommendations"]
             epoch_metrics.update(
                 validation_rmse=validation_rmse,
-                validation_recommendations={name: value for name, value in ranking.items()
-                                            if name not in ("protocol", "diagnostics")})
+                validation_recommendations=ranking)
             tqdm.write(f"Epoch {epoch + 1}/{epochs}: validation RMSE={validation_rmse:.4f}; "
                        f"recommendation metrics={ranking['metrics']} ({ranking['users']} users)")
         model.training_metadata["history"].append(epoch_metrics)
@@ -340,19 +451,8 @@ def main() -> None:
                         help='Path to the input users file')
     parser.add_argument('--input_interactions', type=Path,
                         help='Prepared interactions.jsonl (defaults to the input items directory)')
-    parser.add_argument('--train_ratio', type=float, default=0.8)
-    parser.add_argument('--val_ratio', type=float, default=0.1)
-    parser.add_argument('--batch_size', type=int, default=1024,
-                        help='Number of interactions per training/evaluation batch')
     parser.add_argument('--grid_search', action='store_true',
                         help='Save a validation hyperparameter results table and exit')
-    parser.add_argument('--epochs', type=int, default=5)
-    parser.add_argument('--k_factor', type=int, default=32)
-    parser.add_argument('--lr', type=float, default=0.001)
-    parser.add_argument('--weight_decay', type=float, default=1e-5)
-    parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--ranking_k', type=int, default=10)
-    parser.add_argument('--relevance_threshold', type=float, default=4.0)
     parser.add_argument('--output', type=Path, default=PROJECT_ROOT / "artifacts/matrix_factorization")
     parser.add_argument('--split_path', type=Path,
                         help='Save partitions here (default: <output>/split.pt)')
@@ -364,9 +464,9 @@ def main() -> None:
             input_items=args.input_items,
             input_users=args.input_users,
             input_interactions=args.input_interactions,
-            train_ratio=args.train_ratio,
-            val_ratio=args.val_ratio,
-            batch_size=args.batch_size,
+            train_ratio=TRAIN_RATIO,
+            val_ratio=VAL_RATIO,
+            batch_size=BATCH_SIZE,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))
@@ -376,24 +476,22 @@ def main() -> None:
     split_path = args.split_path if args.split_path is not None else args.output / "split.pt"
     data_metadata = save_cf_split(
         (train_loader, validation_loader, test_loader, num_users, num_items), split_path,
-        args.input_users, args.input_items, args.train_ratio, args.val_ratio)
+        args.input_users, args.input_items, TRAIN_RATIO, VAL_RATIO)
     print(f"Saved split to {split_path}")
     if args.prepare_split_only:
         return
 
     # Only the training partition contributes to gradient updates.
     if args.grid_search:
-        grid_search(train_loader, num_users, num_items, epochs=args.epochs,
-                    validation_loader=validation_loader, output=args.output, seed=args.seed,
-                    ranking_k=args.ranking_k, relevance_threshold=args.relevance_threshold,
-                    data_metadata=data_metadata)
+        grid_search(train_loader, num_users, num_items, epochs=TRAINING_CONFIG["epochs"],
+                    validation_loader=validation_loader, output=args.output,
+                    seed=TRAINING_CONFIG["seed"], ranking_k=TRAINING_CONFIG["ranking_k"],
+                    relevance_threshold=TRAINING_CONFIG["relevance_threshold"],
+                    data_metadata=data_metadata, **GRID_SEARCH_CONFIG)
         return
 
-    model = train_model(train_loader, num_users, num_items, k_factor=args.k_factor,
-                        epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
-                        validation_loader=validation_loader, seed=args.seed,
-                        ranking_k=args.ranking_k, relevance_threshold=args.relevance_threshold,
-                        output=args.output, data_metadata=data_metadata)
+    model = train_model(train_loader, num_users, num_items, validation_loader=validation_loader,
+                        output=args.output, data_metadata=data_metadata, **TRAINING_CONFIG)
     test_metrics = evaluate_metrics(model, test_loader, report_groups=True)
     for label, metrics in (("All test interactions", test_metrics),
                            ("Warm: user and item seen in training", test_metrics["warm"]),

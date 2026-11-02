@@ -11,7 +11,10 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from src.evaluation.evalaute_cf import evaluate
 from src.model.cf_inference import CFRecommender
-from src.training.train_cf import evaluate_rmse, grid_search, save_model, train_model
+from src.training.train_cf import (
+    MatrixFactorisationTrainer, _recommendation_metrics, evaluate_metrics,
+    evaluate_rmse, grid_search, save_model, train_model,
+)
 
 
 def make_loader(rows):
@@ -41,26 +44,25 @@ class CFTrainingTests(unittest.TestCase):
     def test_each_validation_evaluates_ranking_but_lowest_rmse_selects_saved_weights(self):
         states, writes = [], []
 
-        def validation_rmse(model, loader):
+        def validation_metrics(model, loader, **kwargs):
             self.assertIs(loader, self.validation)
+            self.assertIs(kwargs["train_loader"], self.train)
+            self.assertEqual(kwargs["ranking_k"], 2)
+            self.assertEqual(kwargs["relevance_threshold"], 3.5)
+            result = evaluate_metrics(model, loader, **kwargs)
             states.append({key: value.clone() for key, value in model.state_dict().items()})
-            return (0.9, 0.7, 0.8)[len(states) - 1]
-
-        def recommendations(model, train, prior_history, targets, k, threshold):
-            self.assertIs(train, self.train)
-            self.assertEqual(prior_history, ())
-            self.assertIs(targets, self.validation)
-            self.assertFalse(model.training)
             # Ranking improves at epoch 3, while RMSE is best at epoch 2.
-            return {"users": 2, "metrics": {f"ndcg@{k}": len(states) / 10},
-                    "k": k, "relevance_threshold": threshold}
+            result["rmse"] = (0.9, 0.7, 0.8)[len(states) - 1]
+            result["recommendations"]["metrics"]["ndcg@2"] = len(states) / 10
+            return result
 
         def record_save(model, output, metadata):
             writes.append(model.training_metadata["best_epoch"])
             save_model(model, output, metadata)
 
-        with patch("src.training.train_cf.evaluate_rmse", side_effect=validation_rmse), \
-                patch("src.evaluation.evalaute_cf.evaluate", side_effect=recommendations) as ranking, \
+        with patch("src.training.train_cf.evaluate_metrics", side_effect=validation_metrics), \
+                patch("src.training.train_cf._recommendation_metrics", wraps=_recommendation_metrics) as ranking, \
+                patch("src.evaluation.evalaute_cf.evaluate", side_effect=AssertionError("Offline evaluation must not run")), \
                 patch("src.training.train_cf.save_model", side_effect=record_save):
             model = train_model(self.train, 3, 4, k_factor=2, epochs=3, lr=0.02,
                                 validation_loader=self.validation, weight_decay=0.001,
@@ -88,15 +90,69 @@ class CFTrainingTests(unittest.TestCase):
         model = train_model(self.train, 3, 4, k_factor=2, epochs=2,
                             validation_loader=self.validation, ranking_k=3, output=self.root)
         recommender = CFRecommender(self.root / "matrix_factorization_model.pth", self.users, self.items)
-        live = evaluate(model, self.train, (), self.validation, 3, 4)
+        live = evaluate_metrics(model, self.validation, train_loader=self.train,
+                                ranking_k=3, relevance_threshold=4)["recommendations"]
         saved = evaluate(recommender, self.train, (), self.validation, 3, 4)
-        self.assertEqual(live, saved)
+        self.assertEqual(live, {key: value for key, value in saved.items()
+                                if key not in ("protocol", "diagnostics")})
         self.assertEqual(live["users"], 2)
         self.assertEqual(live["coverage"]["recommendable_relevant_fraction"], 1)
         self.assertEqual(live["metrics"]["recall@3"], 1)
         self.assertEqual(live["cold_users"]["users"], 1)
-        self.assertEqual(live["diagnostics"]["test_interactions_already_in_history"], 0)
+        self.assertEqual(saved["diagnostics"]["test_interactions_already_in_history"], 0)
         self.assertEqual(len(model.training_metadata["history"]), 2)
+
+    def test_rating_and_ranking_validation_disable_gradients_and_restore_model_mode(self):
+        model = MatrixFactorisationTrainer(3, 4, k_factor=2, global_mean=4)
+        model.seen_users[:2] = True
+        model.seen_items[:3] = True
+        for parameter in model.parameters():
+            parameter.grad = torch.ones_like(parameter)
+        original = {key: value.clone() for key, value in model.state_dict().items()}
+        observed = []
+
+        def observe_forward(module, inputs):
+            observed.append(("ratings", module.training, torch.is_grad_enabled()))
+
+        def observe_ranking(*args):
+            observed.append(("ranking", args[0].training, torch.is_grad_enabled()))
+            return _recommendation_metrics(*args)
+
+        hook = model.register_forward_pre_hook(observe_forward)
+        self.addCleanup(hook.remove)
+        for training in (True, False):
+            model.train(training)
+            with patch("src.training.train_cf._recommendation_metrics", side_effect=observe_ranking):
+                result = evaluate_metrics(model, self.validation, train_loader=self.train, ranking_k=3)
+            self.assertEqual(model.training, training)
+            self.assertTrue(torch.is_grad_enabled())
+            self.assertIn("rmse", result)
+            self.assertIn("recommendations", result)
+        self.assertTrue(any(name == "ratings" for name, _, _ in observed))
+        self.assertTrue(any(name == "ranking" for name, _, _ in observed))
+        self.assertTrue(all(not training and not gradients for _, training, gradients in observed))
+        for key, value in model.state_dict().items():
+            self.assertTrue(torch.equal(value, original[key]))
+        for parameter in model.parameters():
+            self.assertTrue(torch.equal(parameter.grad, torch.ones_like(parameter)))
+
+    def test_validation_failure_restores_training_mode_and_gradients(self):
+        model = MatrixFactorisationTrainer(3, 4)
+        model.train()
+        with patch("src.training.train_cf._recommendation_metrics", side_effect=RuntimeError("ranking failed")), \
+                self.assertRaisesRegex(RuntimeError, "ranking failed"):
+            evaluate_metrics(model, self.validation, train_loader=self.train)
+        self.assertTrue(model.training)
+        self.assertTrue(torch.is_grad_enabled())
+
+    def test_original_rating_only_validation_does_not_run_recommendation_metrics(self):
+        model = MatrixFactorisationTrainer(3, 4)
+        with patch("src.training.train_cf._recommendation_metrics", side_effect=AssertionError("Rating-only call")):
+            metrics = evaluate_metrics(model, self.validation, report_groups=True)
+            self.assertEqual(evaluate_rmse(model, self.validation), metrics["rmse"])
+        self.assertNotIn("recommendations", metrics)
+        self.assertIn("warm", metrics)
+        self.assertIn("cold", metrics)
 
     def test_validation_without_liked_targets_still_saves_rmse_and_json(self):
         validation = make_loader([(0, 1, 1), (2, 1, 2)])

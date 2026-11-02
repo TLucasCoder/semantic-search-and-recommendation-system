@@ -10,13 +10,20 @@ python -m src.training.train_cf --output artifacts/matrix_factorization_verified
 python -m src.evaluation.evalaute_cf --checkpoint artifacts/matrix_factorization_verified/matrix_factorization_model.pth --relevance-thresholds 3 4 5 --output artifacts/evaluation/cf_diagnostics.json
 ```
 
-Pass the training input paths and ratios if using a dataset other than the
-loader defaults. `--split_path` selects where training saves the split. Add
+Pass the training input paths if using a dataset other than the loader defaults.
+Edit `TRAINING_CONFIG`, `BATCH_SIZE`, `TRAIN_RATIO`, and `VAL_RATIO` near the top
+of `train_cf.py` to change hyperparameters. `GRID_SEARCH_CONFIG` defines the
+search candidates. Training hyperparameters are no longer command-line flags.
+`--split_path` selects where training saves the split. Add
 `--prepare_split_only` to save it without training or creating a checkpoint.
 Training creates the split once per run; subsequent evaluations reuse it.
 
 Each epoch evaluates validation rating RMSE and recommendation metrics
 (NDCG, recall, precision and hit rate), including popularity and history groups.
+Training uses its own `@torch.no_grad()` `evaluate_metrics()` and local ranking
+metric calculations in `train_cf.py`. It does not call the offline evaluator.
+The previous model mode is restored after validation, including on failure.
+Calls without `train_loader` retain the original rating-only behaviour.
 Recommendation targets are validation ratings; only training history is excluded.
 The test partition is never used for epoch or hyperparameter selection.
 
@@ -32,7 +39,7 @@ The final history includes epochs after the selected checkpoint. Grid search
 saves its overall best model and matching JSON, plus the results table.
 
 ```powershell
-python -m src.training.train_cf --epochs 10 --lr 0.001 --k_factor 32 --weight_decay 0.00001 --seed 42 --ranking_k 10 --relevance_threshold 4 --output artifacts/matrix_factorization_verified
+python -m src.training.train_cf
 ```
 
 Evaluation verifies both mapping fingerprints and the saved split fingerprint.

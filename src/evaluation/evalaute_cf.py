@@ -87,7 +87,7 @@ class RankingSummary:
 
 def evaluate_thresholds(recommender, train_loader, validation_loader, test_loader,
                         k=10, relevance_thresholds=(3.0, 4.0, 5.0)):
-    """Compare relevance definitions for an inference wrapper or an in-memory model.
+    """Compare relevance definitions for a loaded recommender.
 
     Targets are held-out ratings >= the threshold for products absent from
     that user's train/validation history. Users without qualifying targets
@@ -132,22 +132,17 @@ def evaluate_thresholds(recommender, train_loader, validation_loader, test_loade
                 # membership deterministic if duplicate records are supplied.
                 test_ratings[user][item] = max(rating, test_ratings[user].get(item, rating))
 
-    indexed = hasattr(recommender, "recommend_indices")
-    model = recommender if indexed else recommender.model
-    user_ids = None if indexed else {index: user for user, index in recommender.users.items()}
-    item_ids = range(model.num_items) if indexed else recommender.item_ids
-    warm_users = model.seen_users.tolist()
-    trained_items = model.seen_items.tolist()
+    user_ids = {index: user for user, index in recommender.users.items()}
+    item_ids = recommender.item_ids
+    warm_users = recommender.model.seen_users.tolist()
+    trained_items = recommender.model.seen_items.tolist()
     popular_items = sorted((item for item in item_ids if trained_items[item]),
                            key=lambda item: (-popularity[item], item))
     summaries = {threshold: RankingSummary(k) for threshold in thresholds}
     for user, ratings in test_ratings.items():
-        if indexed:
-            ranked, _ = model.recommend_indices(user, k, history[user])
-        else:
-            results = recommender.recommend(
-                user_ids[user], k=k, exclude_items=[item_ids[item] for item in history[user]])
-            ranked = [row["parent_asin"] for row in results]
+        results = recommender.recommend(
+            user_ids[user], k=k, exclude_items=[item_ids[item] for item in history[user]])
+        ranked = [row["parent_asin"] for row in results]
         popular = list(islice((item_ids[item] for item in popular_items
                                if item not in history[user]), k))
         rankings = {"cf": ranked, "popularity": popular}
