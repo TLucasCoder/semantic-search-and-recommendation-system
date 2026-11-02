@@ -9,7 +9,7 @@ import torch.nn as nn
 from tqdm.auto import tqdm
 
 
-from src.data.loader import load_cf_data, Default_items, Default_users, PROJECT_ROOT
+from src.data.loader import load_cf_data, save_cf_split, Default_items, Default_users, PROJECT_ROOT
 
 
 class MatrixFactorisationTrainer(nn.Module):
@@ -123,7 +123,7 @@ def evaluate_rmse(model, data_loader):
     return evaluate_metrics(model, data_loader)["rmse"]
 
 
-def train_model(train_loader, num_users, num_items, k_factor=32, epochs=5, lr=0.001,
+def train_model(train_loader, num_users, num_items, k_factor=32, epochs=10, lr=0.001,
                 validation_loader=None, weight_decay=1e-4):
     if epochs <= 0:
         raise ValueError("epochs must be positive.")
@@ -197,11 +197,14 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=5, lr=0.
     model.eval()
     return model
 
-def save_model(model, output: Path) -> None:
+def save_model(model, output: Path, data_metadata=None) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), output/"matrix_factorization_model.pth")
+    checkpoint = model.state_dict() if data_metadata is None else {
+        "state_dict": model.state_dict(), "data": data_metadata,
+    }
+    torch.save(checkpoint, output/"matrix_factorization_model.pth")
 
-def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epochs=5,
+def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epochs=10,
                 lr=(0.001, 0.003), validation_loader=None,
                 output=PROJECT_ROOT / "data/MF/hyperparameter", seed=42,
                 weight_decays=(0.0, 1e-4, 1e-3)):
@@ -278,6 +281,11 @@ def main() -> None:
     parser.add_argument('--grid_search', action='store_true',
                         help='Save a validation hyperparameter results table and exit')
     parser.add_argument('--epochs', type=int, default=5)
+    parser.add_argument('--output', type=Path, default=PROJECT_ROOT / "artifacts/matrix_factorization")
+    parser.add_argument('--split_path', type=Path,
+                        help='Save partitions here (default: <output>/split.pt)')
+    parser.add_argument('--prepare_split_only', action='store_true',
+                        help='Save the split and exit without training')
     args = parser.parse_args()
     try:
         train_loader, validation_loader, test_loader, num_users, num_items = load_cf_data(
@@ -293,6 +301,13 @@ def main() -> None:
 
     print(f"Chronological split: {len(train_loader.dataset)} train, "
           f"{len(validation_loader.dataset)} validation, {len(test_loader.dataset)} test")
+    split_path = args.split_path if args.split_path is not None else args.output / "split.pt"
+    data_metadata = save_cf_split(
+        (train_loader, validation_loader, test_loader, num_users, num_items), split_path,
+        args.input_users, args.input_items, args.train_ratio, args.val_ratio)
+    print(f"Saved split to {split_path}")
+    if args.prepare_split_only:
+        return
 
     # Only the training partition contributes to gradient updates.
     if args.grid_search:
@@ -304,7 +319,7 @@ def main() -> None:
                         epochs=args.epochs, validation_loader=validation_loader)
 
     
-    save_model(model, Path("artifacts/matrix_factorization"))
+    save_model(model, args.output, data_metadata)
     test_metrics = evaluate_metrics(model, test_loader, report_groups=True)
     for label, metrics in (("All test interactions", test_metrics),
                            ("Warm: user and item seen in training", test_metrics["warm"]),

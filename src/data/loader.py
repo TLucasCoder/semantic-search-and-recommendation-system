@@ -1,6 +1,7 @@
 from collections import defaultdict, Counter
 from argparse import ArgumentParser
 from pathlib import Path
+import hashlib
 import numpy as np
 import json
 import torch 
@@ -22,6 +23,46 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 Default_metadata = PROJECT_ROOT / "data/processed/meta/interaction-focused/2000_electronic/2000_elec.jsonl"
 Default_items = PROJECT_ROOT / "data/processed/review/interaction-focused/2000_electronic/cf/items.jsonl"
 Default_users = PROJECT_ROOT / "data/processed/review/interaction-focused/2000_electronic/cf/users.jsonl"
+
+
+def file_sha256(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def save_cf_split(data, path, input_users=Default_users, input_items=Default_items,
+                  train_ratio=0.8, val_ratio=0.1):
+    """Save partition tensors; return the identity to record in the checkpoint."""
+    train, validation, test, num_users, num_items = data
+    path = Path(path).resolve()
+    metadata = {
+        "input_users": str(Path(input_users).resolve()),
+        "input_items": str(Path(input_items).resolve()),
+        "users_sha256": file_sha256(input_users),
+        "items_sha256": file_sha256(input_items),
+        "train_ratio": train_ratio, "val_ratio": val_ratio,
+        "num_users": num_users, "num_items": num_items,
+    }
+    payload = {name: loader.dataset.tensors for name, loader in
+               (("train", train), ("validation", validation), ("test", test))}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    torch.save({**payload, "metadata": metadata}, temporary)
+    temporary.replace(path)
+    return {**metadata, "split_path": str(path), "split_sha256": file_sha256(path)}
+
+
+def load_cf_split(path, batch_size=1024, expected_sha256=None):
+    """Restore saved partitions without reading or splitting interactions."""
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer.")
+    path = Path(path)
+    if expected_sha256 is not None and file_sha256(path) != expected_sha256:
+        raise ValueError("Saved split does not match the checkpoint's split fingerprint.")
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    loaders = tuple(DataLoader(TensorDataset(*saved[name]), batch_size=batch_size,
+                               shuffle=False) for name in ("train", "validation", "test"))
+    return (*loaders, saved["metadata"]["num_users"], saved["metadata"]["num_items"])
 
 
 def load_catalogue(source: Path = Default_metadata) -> tuple[list[str], list[str], list[dict]]:

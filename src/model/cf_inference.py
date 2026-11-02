@@ -3,7 +3,7 @@ from pathlib import Path
 
 import torch
 
-from src.data.loader import Default_items, Default_users, PROJECT_ROOT
+from src.data.loader import Default_items, Default_users, PROJECT_ROOT, file_sha256
 from src.training.train_cf import MatrixFactorisationTrainer
 
 
@@ -11,9 +11,18 @@ class CFRecommender:
     """Load mappings from the same dataset used to train the checkpoint."""
 
     def __init__(self, checkpoint=PROJECT_ROOT / "artifacts/matrix_factorization/matrix_factorization_model.pth",
-                 users_path=Default_users, items_path=Default_items, device="cpu"):
+                 users_path=None, items_path=None, device="cpu"):
         self.device = torch.device(device)
-        state = torch.load(checkpoint, map_location=self.device, weights_only=True)
+        saved = torch.load(checkpoint, map_location=self.device, weights_only=True)
+        self.data_metadata = saved.get("data")
+        state = saved.get("state_dict", saved)
+        metadata = self.data_metadata or {}
+        users_path = users_path if users_path is not None else metadata.get("input_users", Default_users)
+        items_path = items_path if items_path is not None else metadata.get("input_items", Default_items)
+        if self.data_metadata is not None:
+            for name, path in (("users", users_path), ("items", items_path)):
+                if file_sha256(path) != metadata[f"{name}_sha256"]:
+                    raise ValueError(f"{name} mapping does not match the checkpoint's fingerprint: {path}")
         num_users, factors = state["user_embedding.weight"].shape
         num_items = state["item_embedding.weight"].shape[0]
         self.model = MatrixFactorisationTrainer(num_users, num_items, factors).to(self.device)
