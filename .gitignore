@@ -6,3 +6,4 @@ data/processed/
 artifacts/
 _pyacache__/
 *.pyc
+docs/module_docs/

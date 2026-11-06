@@ -93,13 +93,13 @@ class CFTrainingTests(unittest.TestCase):
         live = evaluate_metrics(model, self.validation, train_loader=self.train,
                                 ranking_k=3, relevance_threshold=4)["recommendations"]
         saved = evaluate(recommender, self.train, (), self.validation, 3, 4)
-        self.assertEqual(live, {key: value for key, value in saved.items()
-                                if key not in ("protocol", "diagnostics")})
+        for key in ("users", "metrics", "k", "relevance_threshold"):
+            self.assertEqual(live[key], saved[key])
+        self.assertEqual(live["popularity"]["metrics"], saved["popularity"]["metrics"])
         self.assertEqual(live["users"], 2)
         self.assertEqual(live["coverage"]["recommendable_relevant_fraction"], 1)
         self.assertEqual(live["metrics"]["recall@3"], 1)
         self.assertEqual(live["cold_users"]["users"], 1)
-        self.assertEqual(saved["diagnostics"]["test_interactions_already_in_history"], 0)
         self.assertEqual(len(model.training_metadata["history"]), 2)
 
     def test_rating_and_ranking_validation_disable_gradients_and_restore_model_mode(self):

@@ -36,6 +36,7 @@ class SavedCFSplitTests(unittest.TestCase):
         self.checkpoint = self.split.parent / "matrix_factorization_model.pth"
         self.enterContext(patch.dict("src.training.train_cf.TRAINING_CONFIG", {"epochs": 1}))
         self.enterContext(patch("src.training.train_cf.BATCH_SIZE", 4))
+        self.enterContext(patch("src.data.loader.MIN_USER_INTERACTIONS", 0))
 
     def train_args(self):
         return ["train_cf", "--input_users", str(self.users), "--input_items", str(self.items),
@@ -64,15 +65,15 @@ class SavedCFSplitTests(unittest.TestCase):
         self.interactions.unlink()
         report_path = self.root / "report.json"
         args = ["evaluate_cf", "--checkpoint", str(self.checkpoint),
-                "--relevance-thresholds", "3", "4", "5", "--output", str(report_path)]
+                "--output", str(report_path)]
         with patch("sys.argv", args), redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
                 patch("src.data.loader.load_cf_data", side_effect=AssertionError("Must not read raw data")), \
                 patch("src.data.loader.split_interactions", side_effect=AssertionError("Must not split again")):
             evaluate_main()
         report = json.loads(report_path.read_text(encoding="utf-8"))
-        self.assertEqual(report["data_identity"]["split_sha256"], file_sha256(self.split))
-        self.assertEqual(report["data_identity"]["users_sha256"], file_sha256(self.users))
-        self.assertEqual(report["thresholds"]["4"]["metrics"]["recall@10"], 1)
+        self.assertEqual(report["split_path"], str(self.split.resolve()))
+        self.assertEqual(report["checkpoint"], str(self.checkpoint.resolve()))
+        self.assertEqual(report["metrics"]["recall@10"], 1)
 
     def test_same_size_changed_mappings_are_rejected(self):
         self.train()

@@ -23,6 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 Default_metadata = PROJECT_ROOT / "data/processed/meta/interaction-focused/2000_electronic/2000_elec.jsonl"
 Default_items = PROJECT_ROOT / "data/processed/review/interaction-focused/2000_electronic/cf/items.jsonl"
 Default_users = PROJECT_ROOT / "data/processed/review/interaction-focused/2000_electronic/cf/users.jsonl"
+MIN_USER_INTERACTIONS = 8  # Count prepared interactions in the training partition only; 0 disables filtering.
 
 
 def file_sha256(path):
@@ -35,6 +36,32 @@ def save_cf_split(data, path, input_users=Default_users, input_items=Default_ite
     """Save partition tensors; return the identity to record in the checkpoint."""
     train, validation, test, num_users, num_items = data
     path = Path(path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    info = getattr(train.dataset, "cf_metadata", {})
+    user_mapping = info.get("user_mapping")
+    source_users = Path(input_users).resolve()
+    if user_mapping is not None:
+        users_path = path.with_suffix(".users.jsonl")
+        if users_path == source_users:
+            raise ValueError("The compact users mapping must differ from the source mapping.")
+        retained = {}
+        with source_users.open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    row = json.loads(line)
+                    old_index = row["user_index"]
+                    if old_index in user_mapping:
+                        if old_index in retained:
+                            raise ValueError("Duplicate user index in the source mapping.")
+                        retained[old_index] = {**row, "user_index": user_mapping[old_index]}
+        if len(retained) != num_users:
+            raise ValueError("Retained interaction users are missing from the source mapping.")
+        temporary_users = users_path.with_suffix(".jsonl.tmp")
+        with temporary_users.open("w", encoding="utf-8") as stream:
+            for row in sorted(retained.values(), key=lambda row: row["user_index"]):
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        temporary_users.replace(users_path)
+        input_users = users_path
     metadata = {
         "input_users": str(Path(input_users).resolve()),
         "input_items": str(Path(input_items).resolve()),
@@ -42,12 +69,16 @@ def save_cf_split(data, path, input_users=Default_users, input_items=Default_ite
         "items_sha256": file_sha256(input_items),
         "train_ratio": train_ratio, "val_ratio": val_ratio,
         "num_users": num_users, "num_items": num_items,
+        "min_user_interactions": info.get("min_user_interactions", 0),
     }
+    if user_mapping is not None:
+        metadata.update(source_input_users=str(source_users), source_users_sha256=file_sha256(source_users),
+                        user_filter=info["user_filter"])
     payload = {name: loader.dataset.tensors for name, loader in
                (("train", train), ("validation", validation), ("test", test))}
-    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    torch.save({**payload, "metadata": metadata}, temporary)
+    torch.save({**payload, "metadata": metadata,
+                "popularity_counts": info.get("popularity_counts")}, temporary)
     temporary.replace(path)
     return {**metadata, "split_path": str(path), "split_sha256": file_sha256(path)}
 
@@ -62,6 +93,8 @@ def load_cf_split(path, batch_size=1024, expected_sha256=None):
     saved = torch.load(path, map_location="cpu", weights_only=True)
     loaders = tuple(DataLoader(TensorDataset(*saved[name]), batch_size=batch_size,
                                shuffle=False) for name in ("train", "validation", "test"))
+    loaders[0].dataset.cf_metadata = {"popularity_counts": saved.get("popularity_counts"),
+                                      "min_user_interactions": saved["metadata"].get("min_user_interactions", 0)}
     return (*loaders, saved["metadata"]["num_users"], saved["metadata"]["num_items"])
 
 
@@ -154,16 +187,24 @@ def load_cf_data(
     train_ratio: float = 0.8,
     val_ratio: float = 0.1,
     batch_size: int = 1024,
+    min_user_interactions: int | None = None,
 ):
     """Read prepared MF data and return batched loaders and embedding sizes.
 
     Interaction records default to interactions.jsonl beside the items file.
-    Embedding sizes cover all mapped indices, including held-out entities.
+    Users need MIN_USER_INTERACTIONS training rows (prepared data is deduplicated).
+    Filtering preserves the original time boundaries and compacts user indices.
+    A threshold of 0 retains the original unfiltered mappings.
     """
     
 
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
         raise ValueError("batch_size must be a positive integer.")
+    if min_user_interactions is None:
+        min_user_interactions = MIN_USER_INTERACTIONS
+    if (isinstance(min_user_interactions, bool) or not isinstance(min_user_interactions, int)
+            or min_user_interactions < 0):
+        raise ValueError("min_user_interactions must be a nonnegative integer.")
 
     items_path = Path(input_items)
     interactions_path = (
@@ -188,7 +229,34 @@ def load_cf_data(
     interactions = read_rows(interactions_path)
     tqdm.write("Sorting interactions and creating chronological splits...")
     train, validation, test = split_interactions(interactions, train_ratio, val_ratio)
-    users = read_rows(input_users)
+    del interactions
+    info = {"min_user_interactions": min_user_interactions}
+    if min_user_interactions:
+        counts = Counter(row["user_index"] for row in train)
+        user_mapping = {user: index for index, user in enumerate(sorted(
+            user for user, count in counts.items() if count >= min_user_interactions))}
+        if not user_mapping:
+            raise ValueError(f"No users have at least {min_user_interactions} training interactions.")
+        info["popularity_counts"] = dict(Counter(row["item_index"] for row in train))
+        before = {name: len(rows) for name, rows in (("train", train), ("validation", validation), ("test", test))}
+        train, validation, test = (
+            [{**row, "user_index": user_mapping[row["user_index"]]}
+             for row in rows if row["user_index"] in user_mapping]
+            for rows in (train, validation, test))
+        if not validation or not test:
+            raise ValueError("User filtering left validation or test empty; lower the threshold or adjust the time split.")
+        num_users = len(user_mapping)
+        info.update(user_mapping=user_mapping, user_filter={
+            "counted_partition": "train", "training_users_before": len(counts), "retained_users": num_users,
+            "interactions_before": before,
+            "interactions_after": {"train": len(train), "validation": len(validation), "test": len(test)},
+        })
+        tqdm.write(f"User filter: >= {min_user_interactions} training interactions; "
+                   f"{num_users:,}/{len(counts):,} training users retained.")
+        del counts
+    else:
+        users = read_rows(input_users)
+        num_users = max(row["user_index"] for row in users) + 1
     items = read_rows(items_path)
 
     def make_loader(rows, name, shuffle=False):
@@ -200,10 +268,13 @@ def load_cf_data(
         dataset = TensorDataset(*tensors)
         return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
 
-    return (
+    loaders = (
         make_loader(train, "training", shuffle=True),
         make_loader(validation, "validation"),
         make_loader(test, "test"),
-        max(row["user_index"] for row in users) + 1,
+        num_users,
         max(row["item_index"] for row in items) + 1,
     )
+    # Preserve compact mapping and pre-filter popularity when saving the split.
+    loaders[0].dataset.cf_metadata = info
+    return loaders

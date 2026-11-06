@@ -15,13 +15,13 @@ from src.data.loader import load_cf_data, save_cf_split, Default_items, Default_
 
 # Edit these settings before running: python -m src.training.train_cf
 TRAINING_CONFIG = {
-    "epochs": 15,
+    "epochs": 20,
     "k_factor": 32,
     "lr": 0.001,
-    "weight_decay": 1e-5,
+    "weight_decay": 1e-4,
     "seed": 42,
-    "ranking_k": 10,
-    "relevance_threshold": 4.0,
+    "ranking_k": 15,
+    "relevance_threshold": 3,
 }
 BATCH_SIZE = 1024
 TRAIN_RATIO = 0.8
@@ -127,9 +127,11 @@ class RatingMetrics:
 def _recommendation_metrics(model, train_loader, positives, k, threshold):
     """Validate recommendations against held-out likes, excluding training history."""
     history = defaultdict(set)
-    popularity, training_counts = Counter(), Counter()
+    saved_counts = getattr(train_loader.dataset, "cf_metadata", {}).get("popularity_counts")
+    popularity, training_counts = Counter(saved_counts or {}), Counter()
     for users, items, _ in train_loader:
-        popularity.update(items.tolist())
+        if saved_counts is None:
+            popularity.update(items.tolist())
         training_counts.update(users.tolist())
         for user, item in zip(users.tolist(), items.tolist()):
             history[user].add(item)
