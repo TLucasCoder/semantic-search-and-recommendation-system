@@ -21,7 +21,7 @@ from src.data.loader import Default_metadata, PROJECT_ROOT, load_catalogue
 DEFAULT_OUTPUT = PROJECT_ROOT / "artifacts/tfidf"
 ngram_range = (1, 2)  # unigrams and bigrams
 
-def train_tfidf(documents: list[str]):
+def train_tfidf(documents: list[str], *, max_ngram=None):
     """Return the fitted vectorizer and sparse product-by-term matrix.
 
     Matrix row i corresponds to documents[i], hence item_ids[i].
@@ -30,7 +30,9 @@ def train_tfidf(documents: list[str]):
     if not documents or not any(document.strip() for document in documents):
         raise ValueError("The catalogue contains no usable product text.")
 
-    vectorizer = TfidfVectorizer(stop_words="english", ngram_range=ngram_range, 
+    if max_ngram is not None and (type(max_ngram) is not int or max_ngram not in (1, 2)):
+        raise ValueError("max_ngram must be 1 or 2.")
+    vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, max_ngram) if max_ngram else ngram_range,
                                  min_df=1, sublinear_tf=True)
     
     
@@ -54,13 +56,15 @@ def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=Default_metadata)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--max-ngram", type=int, choices=(1, 2), default=ngram_range[1],
+                        help="1 for unigrams only; 2 for unigrams and bigrams (default).")
     args = parser.parse_args()
 
     try:
         item_ids, documents, metadata = load_catalogue(args.input)
         print(f"Loaded {len(item_ids)} products from {args.input}")
         started = time.perf_counter()
-        vectorizer, matrix = train_tfidf(documents)
+        vectorizer, matrix = train_tfidf(documents, max_ngram=args.max_ngram)
 
         # Save the model and matrix to disk for later use in search and retrieval.
         save_model(args.output, vectorizer, matrix, item_ids, metadata)

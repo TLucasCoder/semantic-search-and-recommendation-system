@@ -29,7 +29,7 @@ Train and evaluate:
 
 ```powershell
 python -m src.training.train_TF-IDF
-python -m src.evaluation.evaluate_tfidf
+python -m src.evaluation.evaluate_tfidf --pool artifacts/evaluation/tfidf_pool/pool.json --judgments artifacts/evaluation/tfidf_pool/judgments.csv
 python -m src.training.train_cf --output artifacts/matrix_factorization_min15
 python -m src.evaluation.evalaute_cf
 ```
@@ -76,6 +76,6 @@ API model locations can be set through `TFIDF_MODEL_DIR`, `MF_CHECKPOINT`, `MF_U
 
 ## Evaluation notes
 
-Popularity counts use the full training partition before user filtering. Previously reviewed products are excluded from recommendations. TF-IDF evaluation without labelled queries uses title self-retrieval as a pipeline check. Current text retrieval is lexical TF-IDF.
+Popularity counts use the full training partition before user filtering. Previously reviewed products are excluded from recommendations. TF-IDF relevance evaluation pools results from multiple saved runs for human grading; see the [pooling workflow](docs/TFIDF_EVALUATION.md) to create the pool and judgments before evaluation. Title self-retrieval requires explicit `--title-proxy` and is only a pipeline check. Current text retrieval is lexical TF-IDF.
 
 Generated data and model artifacts are excluded from Git. Further details: [CF workflow](docs/cf_evaluation.md), [interaction preparation](docs/INTERACTION_STRATEGY.md), and [TF-IDF evaluation](docs/TFIDF_EVALUATION.md).
