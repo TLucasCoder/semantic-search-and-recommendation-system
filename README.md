@@ -50,8 +50,26 @@ The offline evaluator currently defaults to `matrix_factorization_min15` and wri
 Run tests or start the API:
 
 ```powershell
-python -m unittest discover -s test
+python -m unittest discover -s test -t .
 uvicorn api.main:app --reload
+```
+
+Tests mirror the source and script directories:
+
+```text
+test/
+  src/
+    data/          # CF loading and saved splits
+    training/      # CF training
+    evaluation/    # CF and TF-IDF evaluation
+  scripts/         # Data preparation and interaction strategy
+```
+
+Keep `-t .` when discovering tests so imports resolve from the project root. To run one group or file:
+
+```powershell
+python -m unittest discover -s test/src/data -t .
+python -m unittest test.scripts.test_prepare_cf
 ```
 
 API model locations can be set through `TFIDF_MODEL_DIR`, `MF_CHECKPOINT`, `MF_USERS_PATH`, and `MF_ITEMS_PATH`. Filtered CF checkpoints require their matching compact users mapping.
