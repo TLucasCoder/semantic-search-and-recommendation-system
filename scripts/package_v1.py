@@ -47,7 +47,7 @@ def main():
     from src.evaluation.pool_tfidf import load_judgments
 
     RELEASE.mkdir(parents=True, exist_ok=False)
-    for name in ("logs", "data/cf", "cf", "tfidf", "evaluation/inputs", "source"):
+    for name in ("logs", "data/cf", "cf", "tfidf", "evaluation/rebuild/inputs", "evaluation/results", "source"):
         (RELEASE / name).mkdir(parents=True, exist_ok=True)
     for name in ("src", "scripts", "api", "configs"):
         if (ROOT / name).is_dir():
@@ -60,10 +60,10 @@ def main():
                            (Default_users, "data/cf/users.jsonl"),
                            (Default_items.with_name("interactions.jsonl"), "data/cf/interactions.jsonl"),
                            (Default_items.with_name("summary.json"), "data/cf/preparation_summary.json"),
-                           (ROOT / "data/evaluation/tfidf_queries.jsonl", "evaluation/inputs/queries.jsonl")):
+                           (ROOT / "data/evaluation/tfidf_queries.jsonl", "evaluation/rebuild/inputs/queries.jsonl")):
         shutil.copy2(source, RELEASE / target)
-    pool = RELEASE / "evaluation/inputs/pool.json"
-    judgments = RELEASE / "evaluation/inputs/judgments.csv"
+    pool = RELEASE / "evaluation/rebuild/inputs/pool.json"
+    judgments = RELEASE / "evaluation/rebuild/inputs/judgments.csv"
     for path in (pool, judgments):
         shutil.copy2(ROOT / "artifacts/workspace/evaluation/tfidf_pool" / path.name, path)
     manifest = {
@@ -81,28 +81,31 @@ def main():
     try:
         load_judgments(pool, judgments, TFIDFSearch(RELEASE / "tfidf"))
     except ValueError as error:
-        write_json(RELEASE / "evaluation/tfidf_relevance_status.json",
+        write_json(RELEASE / "evaluation/results/tfidf_relevance_status.json",
                    {"status": "unavailable", "reason": str(error)})
         run("evaluate_tfidf_proxy", "src.evaluation.evaluate_tfidf", "--model-dir", RELEASE / "tfidf",
-            "--title-proxy", "--output", RELEASE / "evaluation/tfidf_proxy")
+            "--title-proxy", "--output", RELEASE / "evaluation/results/tfidf_proxy")
         run("build_tfidf_pool", "src.evaluation.pool_tfidf", "--queries",
-            RELEASE / "evaluation/inputs/queries.jsonl", "--run", f"v1={RELEASE / 'tfidf'}",
-            "--output", RELEASE / "evaluation/tfidf_pending_judgments")
+            RELEASE / "evaluation/rebuild/inputs/queries.jsonl", "--run", f"v1={RELEASE / 'tfidf'}",
+            "--output", RELEASE / "evaluation/rebuild/tfidf_pending_judgments")
         manifest["tfidf_relevance"] = "Awaiting judgments for current catalogue; proxy is diagnostic only."
     else:
         run("evaluate_tfidf", "src.evaluation.evaluate_tfidf", "--model-dir", RELEASE / "tfidf",
-            "--pool", pool, "--judgments", judgments, "--output", RELEASE / "evaluation/tfidf")
+            "--pool", pool, "--judgments", judgments, "--output", RELEASE / "evaluation/results/tfidf")
         manifest["tfidf_relevance"] = "Evaluated using existing pooled judgments."
     run("train_cf", "src.training.train_cf", "--input_items", RELEASE / "data/cf/items.jsonl",
         "--input_users", RELEASE / "data/cf/users.jsonl", "--output", RELEASE / "cf")
     checkpoint = RELEASE / "cf/matrix_factorization_model.pth"
     run("evaluate_cf", "src.evaluation.evalaute_cf", "--checkpoint", checkpoint,
         "--k", TRAINING_CONFIG["ranking_k"], "--relevance-threshold", TRAINING_CONFIG["relevance_threshold"],
-        "--output", RELEASE / "evaluation/cf_ranking.json")
+        "--output", RELEASE / "evaluation/results/cf_ranking.json")
     recommender = CFRecommender(checkpoint)
     _, _, test, _, _ = load_cf_split(RELEASE / "cf/split.pt")
-    write_json(RELEASE / "evaluation/cf_ratings.json",
+    write_json(RELEASE / "evaluation/results/cf_ratings.json",
                clean_numbers(evaluate_metrics(recommender.model, test, report_groups=True)))
+    run("complete_pooling", "scripts.complete_v1_pooling")
+    manifest["pooling_supplement"] = json.loads(
+        (RELEASE / "manifest.json").read_text(encoding="utf-8"))["pooling_supplement"]
     manifest.update(status="complete", completed_utc=datetime.now(timezone.utc).isoformat())
     manifest["files"] = {}
     for path in sorted(RELEASE.rglob("*")):

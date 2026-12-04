@@ -19,6 +19,16 @@ class CFRecommender:
             # Bundles can move while their original provenance remains frozen.
             self.data_metadata = dict(self.data_metadata)
             checkpoint_dir = Path(checkpoint).resolve().parent
+            # Resolve historical project paths against the current checkout.
+            for key in ("input_users", "input_items", "source_input_users", "split_path"):
+                recorded = self.data_metadata.get(key)
+                if recorded and not Path(recorded).is_file():
+                    parts = Path(recorded).parts
+                    if PROJECT_ROOT.name in parts:
+                        relative = parts[parts.index(PROJECT_ROOT.name) + 1:]
+                        relocated = PROJECT_ROOT.joinpath(*relative)
+                        if relocated.is_file():
+                            self.data_metadata[key] = str(relocated)
             candidates = {
                 "input_users": checkpoint_dir / "split.users.jsonl",
                 "input_items": checkpoint_dir.parent / "data/cf/items.jsonl",
