@@ -10,11 +10,24 @@ from src.training.train_cf import MatrixFactorisationTrainer
 class CFRecommender:
     """Load mappings from the same dataset used to train the checkpoint."""
 
-    def __init__(self, checkpoint=PROJECT_ROOT / "artifacts/matrix_factorization/matrix_factorization_model.pth",
+    def __init__(self, checkpoint=PROJECT_ROOT / "artifacts/workspace/matrix_factorization/matrix_factorization_model.pth",
                  users_path=None, items_path=None, device="cpu"):
         self.device = torch.device(device)
         saved = torch.load(checkpoint, map_location=self.device, weights_only=True)
         self.data_metadata = saved.get("data")
+        if self.data_metadata is not None:
+            # Bundles can move while their original provenance remains frozen.
+            self.data_metadata = dict(self.data_metadata)
+            checkpoint_dir = Path(checkpoint).resolve().parent
+            candidates = {
+                "input_users": checkpoint_dir / "split.users.jsonl",
+                "input_items": checkpoint_dir.parent / "data/cf/items.jsonl",
+                "split_path": checkpoint_dir / "split.pt",
+            }
+            for key, candidate in candidates.items():
+                recorded = self.data_metadata.get(key)
+                if recorded and not Path(recorded).is_file() and candidate.is_file():
+                    self.data_metadata[key] = str(candidate)
         state = saved.get("state_dict", saved)
         metadata = self.data_metadata or {}
         users_path = users_path if users_path is not None else metadata.get("input_users", Default_users)

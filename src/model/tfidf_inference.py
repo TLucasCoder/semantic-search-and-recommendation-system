@@ -6,7 +6,7 @@ from scipy.sparse import load_npz
 
 
 class TFIDFSearch:
-    def __init__(self, model_dir=Path(__file__).resolve().parents[2] / "artifacts/tfidf"):
+    def __init__(self, model_dir=Path(__file__).resolve().parents[2] / "artifacts/workspace/tfidf"):
         model_dir = Path(model_dir)
         self.vectorizer = joblib.load(model_dir / "vectorizer.joblib")
         self.matrix = load_npz(model_dir / "item_matrix.npz").tocsr()

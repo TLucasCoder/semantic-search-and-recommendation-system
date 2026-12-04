@@ -18,7 +18,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from src.data.loader import Default_metadata, PROJECT_ROOT, load_catalogue
 
 
-DEFAULT_OUTPUT = PROJECT_ROOT / "artifacts/tfidf"
+DEFAULT_OUTPUT = PROJECT_ROOT / "artifacts/workspace/tfidf"
 ngram_range = (1, 2)  # unigrams and bigrams
 
 def train_tfidf(documents: list[str], *, max_ngram=None):

@@ -14,16 +14,16 @@ Use diverse queries and keep development and final evaluation sets separate. Sav
 
 ## 2. Build the pool
 
-Run from the project root. First create the unigram variant (`artifacts/tfidf` is the existing unigram/bigram model):
+Run from the project root. First create the unigram variant (`artifacts/workspace/tfidf` is the existing unigram/bigram model):
 
 ```powershell
-python -m src.training.train_TF-IDF --max-ngram 1 --output artifacts/tfidf_unigrams
+python -m src.training.train_TF-IDF --max-ngram 1 --output artifacts/workspace/tfidf_unigrams
 ```
 
 Both runs must use the same input catalogue; pass `--input` when using a custom dataset. Then build the pool:
 
 ```powershell
-python -m src.evaluation.pool_tfidf --queries data/evaluation/tfidf_queries.jsonl --run bigrams=artifacts/tfidf --run unigrams=artifacts/tfidf_unigrams --depth 20 --output artifacts/evaluation/tfidf_pool
+python -m src.evaluation.pool_tfidf --queries data/evaluation/tfidf_queries.jsonl --run bigrams=artifacts/workspace/tfidf --run unigrams=artifacts/workspace/tfidf_unigrams --depth 20 --output artifacts/workspace/evaluation/tfidf_pool
 ```
 
 This merges each run's top 20 results per query, removes duplicates, and shuffles candidates reproducibly. Outputs:
@@ -49,7 +49,7 @@ Grade every row consistently. Blanks are unjudged, not zeros. Investigate missin
 ## 4. Evaluate
 
 ```powershell
-python -m src.evaluation.evaluate_tfidf --model-dir artifacts/tfidf --pool artifacts/evaluation/tfidf_pool/pool.json --judgments artifacts/evaluation/tfidf_pool/judgments.csv --k 10 --output artifacts/evaluation/tfidf_bigrams
+python -m src.evaluation.evaluate_tfidf --model-dir artifacts/workspace/tfidf --pool artifacts/workspace/evaluation/tfidf_pool/pool.json --judgments artifacts/workspace/evaluation/tfidf_pool/judgments.csv --k 10 --output artifacts/workspace/evaluation/tfidf_bigrams
 ```
 
 Repeat for each model, changing `--model-dir` and `--output`. Evaluation requires `k <= depth`, matching catalogue metadata, complete pool judgments, and judgments for every returned result. If a new run retrieves unjudged products, expand and judge the pool, then rescore all runs.

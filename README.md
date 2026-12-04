@@ -14,6 +14,19 @@ A prototype using Amazon Electronics metadata and reviews for TF-IDF product sea
 
 ## Run
 
+Generated outputs live under one root:
+
+```text
+artifacts/
+  release/v1/     # Frozen models, data snapshots, source, and evaluation results
+  workspace/      # Active training runs, experiments, and evaluation pools
+```
+
+Training, inference, and evaluation defaults use `artifacts/workspace/`.
+Release files preserve their original provenance and checksums. To evaluate v1,
+pass `--checkpoint artifacts/release/v1/cf/matrix_factorization_model.pth`;
+the loader resolves bundled mappings and split files after relocation.
+
 Run commands from the project root with PyTorch, NumPy, SciPy, scikit-learn, joblib, and tqdm installed. The API additionally requires `api/requirements.txt`.
 
 Prepare an interaction-ranked catalogue and CF data:
@@ -29,8 +42,8 @@ Train and evaluate:
 
 ```powershell
 python -m src.training.train_TF-IDF
-python -m src.evaluation.evaluate_tfidf --pool artifacts/evaluation/tfidf_pool/pool.json --judgments artifacts/evaluation/tfidf_pool/judgments.csv
-python -m src.training.train_cf --output artifacts/matrix_factorization_min15
+python -m src.evaluation.evaluate_tfidf --pool artifacts/workspace/evaluation/tfidf_pool/pool.json --judgments artifacts/workspace/evaluation/tfidf_pool/judgments.csv
+python -m src.training.train_cf --output artifacts/workspace/matrix_factorization_min15
 python -m src.evaluation.evalaute_cf
 ```
 
@@ -45,7 +58,7 @@ split.pt                         # Saved train/validation/test tensors
 split.users.jsonl                # Compact user mapping
 ```
 
-The offline evaluator currently defaults to `matrix_factorization_min15` and writes `artifacts/evaluation/cf_results.json`. Use `--checkpoint` for another run; align evaluation K and relevance threshold when comparing results.
+The offline evaluator currently defaults to `matrix_factorization_min15` and writes `artifacts/workspace/evaluation/cf_results.json`. Use `--checkpoint` for another run; align evaluation K and relevance threshold when comparing results.
 
 Run tests or start the API:
 

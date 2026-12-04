@@ -31,9 +31,9 @@ class Health(BaseModel):
 @asynccontextmanager
 async def lifespan(app):
     loaders = {
-        "tfidf": lambda: TFIDFSearch(os.getenv("TFIDF_MODEL_DIR", str(PROJECT_ROOT / "artifacts/tfidf"))),
+        "tfidf": lambda: TFIDFSearch(os.getenv("TFIDF_MODEL_DIR", str(PROJECT_ROOT / "artifacts/workspace/tfidf"))),
         "mf": lambda: CFRecommender(
-            checkpoint=Path(os.getenv("MF_CHECKPOINT", str(PROJECT_ROOT / "artifacts/matrix_factorization/matrix_factorization_model.pth"))),
+            checkpoint=Path(os.getenv("MF_CHECKPOINT", str(PROJECT_ROOT / "artifacts/workspace/matrix_factorization/matrix_factorization_model.pth"))),
             users_path=Path(os.getenv("MF_USERS_PATH", str(Default_users))),
             items_path=Path(os.getenv("MF_ITEMS_PATH", str(Default_items))),
         ),

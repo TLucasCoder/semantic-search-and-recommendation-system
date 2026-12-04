@@ -8,8 +8,8 @@ import math
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CHECKPOINT = PROJECT_ROOT / "artifacts/matrix_factorization_min15/matrix_factorization_model.pth"
-DEFAULT_OUTPUT = PROJECT_ROOT / "artifacts/evaluation/cf_results.json"
+DEFAULT_CHECKPOINT = PROJECT_ROOT / "artifacts/workspace/matrix_factorization_min15/matrix_factorization_model.pth"
+DEFAULT_OUTPUT = PROJECT_ROOT / "artifacts/workspace/evaluation/cf_results.json"
 
 
 def ranking_metrics(ranked_ids, relevant, k=15):

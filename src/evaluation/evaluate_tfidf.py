@@ -122,12 +122,12 @@ def evaluate(model_dir, queries_path=None, k=10, limit=200, seed=42, *,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-dir", type=Path, default=PROJECT_ROOT / "artifacts/tfidf")
+    parser.add_argument("--model-dir", type=Path, default=PROJECT_ROOT / "artifacts/workspace/tfidf")
     parser.add_argument("--pool", type=Path, help="pool.json from pool_tfidf.")
     parser.add_argument("--judgments", type=Path, help="Completed judgments.csv with grades 0-3.")
     parser.add_argument("--title-proxy", action="store_true", help="Explicit pipeline diagnostic only.")
     parser.add_argument("--queries", type=Path, help="JSONL with query_id, query and relevance {product_id: grade}.")
-    parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "artifacts/tfidf/evaluation")
+    parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "artifacts/workspace/tfidf/evaluation")
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--limit", type=int, default=200, help="Number of proxy queries; labelled queries are all evaluated.")
     parser.add_argument("--seed", type=int, default=42)

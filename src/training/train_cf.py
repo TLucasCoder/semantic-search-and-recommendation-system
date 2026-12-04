@@ -383,7 +383,7 @@ def save_model(model, output: Path, data_metadata=None) -> None:
 
 def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epochs=10,
                 lr=(0.001, 0.003), validation_loader=None,
-                output=PROJECT_ROOT / "data/MF/hyperparameter", seed=42,
+                output=PROJECT_ROOT / "artifacts/workspace/hyperparameter", seed=42,
                 weight_decays=(0.0, 1e-4, 1e-3), ranking_k=10,
                 relevance_threshold=4.0, data_metadata=None):
     """Save results; return the best (k, epochs, lr, weight_decay).
@@ -455,7 +455,7 @@ def main() -> None:
                         help='Prepared interactions.jsonl (defaults to the input items directory)')
     parser.add_argument('--grid_search', action='store_true',
                         help='Save a validation hyperparameter results table and exit')
-    parser.add_argument('--output', type=Path, default=PROJECT_ROOT / "artifacts/matrix_factorization")
+    parser.add_argument('--output', type=Path, default=PROJECT_ROOT / "artifacts/workspace/matrix_factorization")
     parser.add_argument('--split_path', type=Path,
                         help='Save partitions here (default: <output>/split.pt)')
     parser.add_argument('--prepare_split_only', action='store_true',
