@@ -66,6 +66,7 @@ class SavedCFSplitTests(unittest.TestCase):
             self.train()
         automatic = json.loads((self.split.parent / "test_results.json").read_text(encoding="utf-8"))
         self.assertEqual(automatic["bce_scope"], "observed_test_purchases")
+        self.assertEqual(automatic["training_loss"], "BPR")
         recommender = CFRecommender(self.checkpoint)
         train, _, test, _, _ = load_cf_split(self.split)
         users, items, labels = test.dataset.tensors

@@ -6,11 +6,11 @@ A prototype using Amazon Electronics metadata and reviews for TF-IDF product sea
 
 - **Data preparation:** extract catalogue products and matching reviews, validate records, deduplicate user/product pairs, and create ID mappings.
 - **TF-IDF:** search product text and retrieve similar products using unigrams and bigrams.
-- **Collaborative filtering:** PyTorch matrix factorisation with user/item embeddings, biases, and a global log-odds offset, trained with binary cross-entropy.
+- **Collaborative filtering:** PyTorch matrix factorisation with user/item embeddings, biases, and a global log-odds offset, trained with Bayesian Personalized Ranking (BPR): `mean(softplus(negative_score - positive_score))`.
 - **Without-embeddings comparison:** evaluate the same MF model with its latent dot product disabled, keeping its learned global offset and user/item biases. This comparison performs no additional training. Existing bias-only checkpoints remain available for historical comparisons.
 - **User filtering:** retain users meeting a minimum training-interaction count, compact their indices, and preserve the original chronological split boundaries.
 - **Implicit interactions:** every recorded review is an observed purchase (`1`), regardless of its rating. Unobserved pairs supply negative labels (`0`); confidence and satisfaction are not encoded. Source datasets remain unchanged.
-- **Negative sampling:** `sample_negative_interactions` in `src/training/train_cf.py` uniformly resamples four negatives per training positive every epoch, with replacement. All known purchases across train/validation/test are excluded. A user with no unobserved items raises an error.
+- **Negative sampling:** `sample_negative_interactions` in `src/training/train_cf.py` uniformly resamples four negatives per training positive every epoch, with replacement. For BPR, each observed purchase forms four `(user, positive_item, negative_item)` training triples. All known purchases across train/validation/test are excluded from negatives. A user with no unobserved items raises an error.
 - **Validation:** BCE and ranking metrics for MF with and without embeddings, plus popularity ranking metrics, are displayed and saved every epoch under `no_grad()`. Highest full-MF validation NDCG selects the saved model; all held-out reviews are relevant.
 - **Evaluation:** after training (or grid search), the selected checkpoint's test BCE, Brier score, and NDCG/recall/precision/hit rate against a popularity baseline are displayed and saved using its verified split.
 - **API:** FastAPI endpoints for search, similar products, user recommendations, and health checks.
@@ -93,7 +93,7 @@ API model locations can be set through `TFIDF_MODEL_DIR`, `MF_CHECKPOINT`, `MF_U
 
 ## Evaluation notes
 
-The loader preserves the chronological split and user filtering on observed reviews only. Negative samples exist only in each epoch's training loader and are never saved into the observed split. Validation/test BCE and Brier diagnostics contain positives only; use ranking metrics for model comparisons. Recommendation scores are logits, not predicted star ratings or calibrated purchase probabilities.
+The loader preserves the chronological split and user filtering on observed reviews only. Negative samples exist only in each epoch's training loader and are never saved into the observed split. Training history records `train_bpr_loss`, averaged over positive/negative pairs. Validation/test BCE and Brier diagnostics contain positives only and remain auxiliary diagnostics; they are not the BPR objective or calibrated probability assessments. Use ranking metrics for model comparisons. In same-user BPR score differences, the global offset and user bias cancel, so ranking learning comes from the item biases and latent interactions. Recommendation scores are logits, not predicted star ratings or calibrated purchase probabilities.
 
 Popularity counts use the full training partition before user filtering. Previously reviewed products are excluded from recommendations. TF-IDF relevance evaluation pools results from multiple saved runs for human grading; see the [pooling workflow](docs/TFIDF_EVALUATION.md) to create the pool and judgments before evaluation. Title self-retrieval requires explicit `--title-proxy` and is only a pipeline check. Current text retrieval is lexical TF-IDF.
 

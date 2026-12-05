@@ -19,7 +19,7 @@ TRAINING_CONFIG = {
     "epochs": 10,
     "k_factor": 32,
     "lr": 0.001,
-    "weight_decay": 1e-5,
+    "weight_decay": 1e-6,
     "seed": 42,
     "ranking_k": 15,
     "negative_ratio": 4,
@@ -50,12 +50,14 @@ def observed_items_by_user(*loaders):
 
 
 def sample_negative_interactions(train_loader, num_items, observed_items=None,
-                                 negative_ratio=4, generator=None):
+                                 negative_ratio=4, generator=None, pairwise=False):
     """Return one epoch of positives plus uniform unobserved negatives.
 
     Sample with replacement, per user, to guarantee the requested ratio even
     for dense histories. Pass all split observations to avoid false negatives.
     The source loader and its tensors are never modified.
+    With pairwise=True, return (user, positive_item, negative_item) triples,
+    pairing every observed record with exactly negative_ratio sampled items.
     """
     if isinstance(negative_ratio, bool) or not isinstance(negative_ratio, int) or negative_ratio < 1:
         raise ValueError("negative_ratio must be a positive integer.")
@@ -73,11 +75,13 @@ def sample_negative_interactions(train_loader, num_items, observed_items=None,
     if not torch.all(labels == 1):
         raise ValueError("Training observations must have implicit labels of 1.")
     observed = defaultdict(set)
+    positives_by_user = defaultdict(list)
     for user, item in zip(users.tolist(), items.tolist()):
         observed[user].add(item)
+        positives_by_user[user].append(item)
     for user, excluded in (observed_items or {}).items():
         observed[user].update(excluded)
-    negative_users, negative_items = [], []
+    negative_users, negative_items, paired_positives = [], [], []
     for user, count in sorted(Counter(users.tolist()).items()):
         blocked = torch.tensor(sorted(observed[user]), dtype=torch.long)
         if blocked.numel() and (blocked[0] < 0 or blocked[-1] >= num_items):
@@ -92,11 +96,22 @@ def sample_negative_interactions(train_loader, num_items, observed_items=None,
         sampled = ranks + torch.searchsorted(offsets, ranks, right=True)
         negative_users.append(torch.full_like(sampled, user))
         negative_items.append(sampled)
-    dataset = TensorDataset(
-        torch.cat((users, *negative_users)), torch.cat((items, *negative_items)),
-        torch.cat((torch.ones(len(users)), torch.zeros(len(users) * negative_ratio))),
-    )
+        if pairwise:
+            paired_positives.append(torch.tensor(positives_by_user[user], dtype=torch.long)
+                                    .repeat_interleave(negative_ratio))
+    if pairwise:
+        dataset = TensorDataset(torch.cat(negative_users), torch.cat(paired_positives), torch.cat(negative_items))
+    else:
+        dataset = TensorDataset(
+            torch.cat((users, *negative_users)), torch.cat((items, *negative_items)),
+            torch.cat((torch.ones(len(users)), torch.zeros(len(users) * negative_ratio))),
+        )
     return DataLoader(dataset, batch_size=train_loader.batch_size, shuffle=True, generator=generator)
+
+
+def bpr_loss(positive_scores, negative_scores):
+    """Mean -log(sigmoid(positive - negative)), using stable softplus."""
+    return nn.functional.softplus(negative_scores - positive_scores).mean()
 
 
 class BiasOnlyTrainer(nn.Module):
@@ -156,8 +171,8 @@ class MatrixFactorisationTrainer(BiasOnlyTrainer):
         self.item_embedding = nn.Embedding(num_items, k_factor)
         self.k = k_factor
         self.use_embeddings = True
-        nn.init.normal_(self.user_embedding.weight, std=0.05)
-        nn.init.normal_(self.item_embedding.weight, std=0.05)
+        nn.init.normal_(self.user_embedding.weight, std=0.07)
+        nn.init.normal_(self.item_embedding.weight, std=0.07)
 
     def forward(self, user_indices, item_indices):
         if not self.use_embeddings:
@@ -376,6 +391,7 @@ def evaluate_test(checkpoint, train_loader, test_loader, output_path, ranking_k=
     result = evaluate_metrics(model, test_loader, report_groups=True,
                               train_loader=train_loader, ranking_k=ranking_k)
     result.update(bce_scope="observed_test_purchases", ranking_history="train",
+                  training_loss=saved.get("training", {}).get("loss"),
                   checkpoint=str(checkpoint.resolve()))
     if saved.get("data") is not None:
         result["split_path"] = saved["data"]["split_path"]
@@ -421,7 +437,7 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         model.seen_items[items] = True
     if not positive_count:
         raise ValueError("Cannot train on an empty dataset.")
-    # Prior log-odds of the sampled 1:negative_ratio training distribution.
+    # Preserve the existing offset; it cancels in same-user BPR score differences.
     model.global_mean.fill_(-math.log(negative_ratio))
     model.to(device)
 
@@ -430,11 +446,12 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         lr=lr,
         weight_decay=weight_decay
     )
-    criterion = nn.BCEWithLogitsLoss()
     best_ndcg = float("-inf")
     best_state = None
     model.training_metadata = {
-        "model": model_type, "optimizer": "Adam", "loss": "BCEWithLogitsLoss",
+        "model": model_type, "optimizer": "Adam", "loss": "BPR",
+        "loss_formula": "mean(softplus(negative_score - positive_score))",
+        "evaluation_diagnostic": "observed_positive_BCE",
         "interaction_type": "implicit", "negative_ratio": negative_ratio,
         "negative_sampling": "uniform_with_replacement", "resample_every_epoch": True,
         "negative_exclusion_partitions": ["train"] + (["validation"] if validation_loader is not None else [])
@@ -459,27 +476,29 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         examples_seen = 0
         model.train()
         epoch_loader = sample_negative_interactions(
-            train_loader, num_items, observed, negative_ratio, generator)
+            train_loader, num_items, observed, negative_ratio, generator, pairwise=True)
         with tqdm(epoch_loader, desc=f"{model_type} epoch {epoch + 1}/{epochs}", unit="batch") as progress:
-            for user_idx, item_idx, labels in progress:
+            for user_idx, positive_idx, negative_idx in progress:
                 user_idx = user_idx.to(device)
-                item_idx = item_idx.to(device)
-                labels = labels.to(device)
+                positive_idx = positive_idx.to(device)
+                negative_idx = negative_idx.to(device)
 
                 optimizer.zero_grad()
 
-                predicted = model(user_idx, item_idx)
-                loss = criterion(predicted, labels)
+                positive_scores = model(user_idx, positive_idx)
+                negative_scores = model(user_idx, negative_idx)
+                loss = bpr_loss(positive_scores, negative_scores)
 
                 loss.backward()
                 optimizer.step()
 
-                batch_size = labels.numel()
+                batch_size = user_idx.numel()
                 total_loss += loss.item() * batch_size
                 examples_seen += batch_size
-                progress.set_postfix(bce=f"{total_loss / examples_seen:.4f}")
+                progress.set_postfix(bpr=f"{total_loss / examples_seen:.4f}")
                 
-        epoch_metrics = {"epoch": epoch + 1, "train_bce": total_loss / examples_seen,
+        epoch_metrics = {"epoch": epoch + 1, "train_bpr_loss": total_loss / examples_seen,
+                         "training_pairs": examples_seen,
                          "positive_examples": positive_count, "negative_examples": positive_count * negative_ratio}
 
         probe = embedding_probe(model)

@@ -13,7 +13,7 @@ from src.evaluation.evalaute_cf import evaluate
 from src.model.cf_inference import CFRecommender
 from src.training.train_cf import (
     BiasOnlyTrainer, MatrixFactorisationTrainer, _recommendation_metrics, evaluate_metrics,
-    embedding_probe, evaluate_test, evaluate_without_embeddings, grid_search, save_model,
+    bpr_loss, embedding_probe, evaluate_test, evaluate_without_embeddings, grid_search, save_model,
     train_model, sample_negative_interactions, observed_items_by_user,
 )
 
@@ -84,7 +84,8 @@ class CFTrainingTests(unittest.TestCase):
         for mf_epoch, bias_epoch in zip(samples[:2], samples[2:]):
             self.assertTrue(all(torch.equal(a, b) for a, b in zip(mf_epoch, bias_epoch)))
         self.assertEqual(mf_path.read_bytes(), mf_bytes)
-        self.assertTrue(torch.any(baseline.user_bias.weight != 0))
+        # A same-user BPR comparison cancels the user bias.
+        self.assertTrue(torch.allclose(baseline.user_bias.weight, torch.zeros_like(baseline.user_bias.weight)))
         self.assertTrue(torch.any(baseline.item_bias.weight != 0))
         bias_path = self.root / "bias_only_model.pth"
         restored = CFRecommender(bias_path, self.users, self.items)
@@ -329,6 +330,48 @@ class CFTrainingTests(unittest.TestCase):
             with self.subTest(ratio=ratio), self.assertRaises(ValueError):
                 sample_negative_interactions(self.train, 4, negative_ratio=ratio)
 
+    def test_bpr_loss_prefers_positive_scores_and_is_stable_at_extreme_margins(self):
+        positive = torch.tensor([0.0], requires_grad=True)
+        negative = torch.tensor([0.0], requires_grad=True)
+        loss = bpr_loss(positive, negative)
+        self.assertAlmostEqual(loss.item(), 0.69314718)
+        loss.backward()
+        self.assertLess(positive.grad.item(), 0)
+        self.assertGreater(negative.grad.item(), 0)
+        good = bpr_loss(torch.tensor([5.0]), torch.tensor([-5.0]))
+        bad = bpr_loss(torch.tensor([-5.0]), torch.tensor([5.0]))
+        self.assertLess(good.item(), loss.item())
+        self.assertGreater(bad.item(), loss.item())
+        extreme = bpr_loss(torch.tensor([-1000.0, 1000.0]), torch.tensor([1000.0, -1000.0]))
+        self.assertTrue(torch.isfinite(extreme))
+
+    def test_pairwise_sampler_pairs_each_purchase_with_four_uniform_unobserved_items(self):
+        observed = observed_items_by_user(self.train, self.validation)
+        binary = sample_negative_interactions(self.train, 10, observed,
+                                              generator=torch.Generator().manual_seed(17))
+        pairs = sample_negative_interactions(self.train, 10, observed, pairwise=True,
+                                             generator=torch.Generator().manual_seed(17))
+        users, positives, negatives = pairs.dataset.tensors
+        self.assertEqual(len(users), 12)
+        self.assertTrue(all(t.dtype == torch.long for t in pairs.dataset.tensors))
+        expected = {(0, 0): 4, (1, 1): 4, (1, 2): 4}
+        from collections import Counter
+        self.assertEqual(Counter(zip(users.tolist(), positives.tolist())), expected)
+        for user, negative in zip(users.tolist(), negatives.tolist()):
+            self.assertNotIn(negative, observed[user])
+        self.assertTrue(torch.equal(negatives, binary.dataset.tensors[1][3:]))
+
+    def test_training_uses_bpr_without_binary_loss_when_validation_is_not_requested(self):
+        with patch("src.training.train_cf.bpr_loss", wraps=bpr_loss) as criterion, \
+                patch("torch.nn.functional.binary_cross_entropy_with_logits",
+                      side_effect=AssertionError("BCE must not be used for training")):
+            model = train_model(self.train, 3, 4, epochs=1, seed=7)
+        self.assertGreater(criterion.call_count, 0)
+        metadata = model.training_metadata
+        self.assertEqual(metadata["loss"], "BPR")
+        self.assertNotIn("train_bce", metadata["history"][0])
+        self.assertGreater(metadata["history"][0]["train_bpr_loss"], 0)
+
     def test_training_resamples_each_epoch_excludes_all_splits_and_preserves_seen_masks(self):
         test = make_loader([(0, 2, 1)])
         sampled = []
@@ -342,17 +385,20 @@ class CFTrainingTests(unittest.TestCase):
             model = train_model(self.train, 3, 8, epochs=3, validation_loader=self.validation,
                                 test_loader=test, seed=7)
         self.assertEqual(len(sampled), 3)
-        self.assertFalse(torch.equal(sampled[0][1], sampled[1][1]))
-        for users, items, labels in sampled:
-            self.assertEqual((labels == 0).sum().item(), 12)
+        self.assertFalse(torch.equal(sampled[0][2], sampled[1][2]))
+        for users, positives, negatives in sampled:
+            self.assertEqual(len(negatives), 12)
+            self.assertEqual(len(positives), 12)
             self.assertFalse(any(user == 0 and item in (0, 1, 2)
-                                 for user, item in zip(users[labels == 0], items[labels == 0])))
+                                 for user, item in zip(users, negatives)))
         self.assertEqual(model.seen_users.tolist(), [True, True, False])
         self.assertEqual(model.seen_items.tolist(), [True, True, True, False, False, False, False, False])
-        self.assertEqual(model.training_metadata["loss"], "BCEWithLogitsLoss")
+        self.assertEqual(model.training_metadata["loss"], "BPR")
         self.assertTrue(model.training_metadata["resample_every_epoch"])
         for epoch in model.training_metadata["history"]:
             self.assertEqual((epoch["positive_examples"], epoch["negative_examples"]), (3, 12))
+            self.assertEqual(epoch["training_pairs"], 12)
+            self.assertIn("train_bpr_loss", epoch)
 
 
 if __name__ == "__main__":
