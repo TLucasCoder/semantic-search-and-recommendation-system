@@ -12,7 +12,7 @@ import torch
 from src.data.loader import file_sha256, load_cf_data, load_cf_split, save_cf_split
 from src.evaluation.evalaute_cf import main as evaluate_main
 from src.model.cf_inference import CFRecommender
-from src.training.train_cf import main as train_main, save_model
+from src.training.train_cf import evaluate_metrics, evaluate_test, evaluate_without_embeddings, main as train_main, save_model
 
 
 class SavedCFSplitTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class SavedCFSplitTests(unittest.TestCase):
         self.users.write_text("".join(json.dumps({"user_id": f"u{i}", "user_index": i}) + "\n"
                                       for i in range(3)), encoding="utf-8")
         self.items.write_text("".join(json.dumps({"parent_asin": f"p{i}", "item_index": i}) + "\n"
-                                      for i in range(4)), encoding="utf-8")
+                                      for i in range(6)), encoding="utf-8")
         pairs = [(0, 0, 5), (0, 1, 4), (1, 0, 3), (1, 3, 5), (1, 2, 4),
                  (2, 0, 4), (2, 1, 2), (2, 2, 3), (0, 2, 2), (0, 3, 5)]
         self.interactions.write_text("".join(json.dumps({
@@ -52,7 +52,7 @@ class SavedCFSplitTests(unittest.TestCase):
         metadata = save_cf_split(original, self.split, self.users, self.items)
         self.interactions.unlink()
         restored = load_cf_split(self.split, batch_size=2, expected_sha256=metadata["split_sha256"])
-        self.assertEqual(restored[3:], (3, 4))
+        self.assertEqual(restored[3:], (3, 6))
         self.assertEqual([len(part.dataset) for part in restored[:3]], [8, 1, 1])
         for before, after in zip(original[:3], restored[:3]):
             self.assertEqual(after.batch_size, 2)
@@ -61,7 +61,37 @@ class SavedCFSplitTests(unittest.TestCase):
                 self.assertEqual(a.dtype, b.dtype)
 
     def test_training_checkpoint_and_evaluation_use_saved_split_without_raw_data(self):
-        self.train()
+        with patch("src.evaluation.evalaute_cf.evaluate_checkpoint", side_effect=AssertionError("Must use training metrics")), \
+                patch("src.evaluation.evalaute_cf.evaluate", side_effect=AssertionError("Must use training rankings")):
+            self.train()
+        automatic = json.loads((self.split.parent / "test_results.json").read_text(encoding="utf-8"))
+        self.assertEqual(automatic["bce_scope"], "observed_test_purchases")
+        recommender = CFRecommender(self.checkpoint)
+        train, _, test, _, _ = load_cf_split(self.split)
+        users, items, labels = test.dataset.tensors
+        with torch.no_grad():
+            expected_bce = torch.nn.functional.binary_cross_entropy_with_logits(
+                recommender.model(users, items), labels).item()
+        self.assertAlmostEqual(automatic["bce"], expected_bce)
+        self.assertEqual(automatic["count"], len(test.dataset))
+        self.assertIn("brier_score", automatic)
+        self.assertIn("warm", automatic)
+        self.assertIn("cold", automatic)
+        self.assertEqual(set(automatic["recommendations"]["metrics"]),
+                         {"ndcg@15", "recall@15", "precision@15", "hit_rate@15"})
+        expected = evaluate_metrics(recommender.model, test, report_groups=True,
+                                    train_loader=train, ranking_k=15)
+        for key, value in expected.items():
+            self.assertEqual(automatic[key], value)
+        self.assertEqual(automatic["ranking_history"], "train")
+        self.assertIn("coverage", automatic["recommendations"])
+        self.assertIn("warm_users_warm_items", automatic["recommendations"])
+        self.assertNotIn("bias_only", automatic)
+        self.assertIn("without_embeddings", automatic)
+        expected_ablated = evaluate_without_embeddings(recommender.model, test, report_groups=True,
+                                                      train_loader=train, ranking_k=15)
+        self.assertEqual(automatic["without_embeddings"], expected_ablated)
+        self.assertFalse((self.split.parent / "bias_only_model.pth").exists())
         self.interactions.unlink()
         report_path = self.root / "report.json"
         args = ["evaluate_cf", "--checkpoint", str(self.checkpoint),
@@ -73,7 +103,35 @@ class SavedCFSplitTests(unittest.TestCase):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["split_path"], str(self.split.resolve()))
         self.assertEqual(report["checkpoint"], str(self.checkpoint.resolve()))
-        self.assertEqual(report["metrics"]["recall@10"], 1)
+        self.assertEqual(report["metrics"]["recall@15"], 1)
+        self.assertEqual(report["bce"], automatic["bce"])
+
+    def test_grid_search_evaluates_test_once_after_all_validation_runs(self):
+        def evaluate_after_search(*args, **kwargs):
+            results = json.loads((self.split.parent / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(results), 2)
+            training = json.loads(self.checkpoint.with_suffix(".json").read_text(encoding="utf-8"))
+            self.assertEqual(training["best_validation_ndcg"], results[0]["validation_ndcg"])
+            return evaluate_test(*args, **kwargs)
+
+        args = [*self.train_args(), "--grid_search"]
+        settings = {"k_factors": (1, 2), "lr": (0.01,), "weight_decays": (0.0,)}
+        output = StringIO()
+        with patch("sys.argv", args), redirect_stdout(output), redirect_stderr(StringIO()), \
+                patch.dict("src.training.train_cf.GRID_SEARCH_CONFIG", settings), \
+                patch("src.training.train_cf.evaluate_test", side_effect=evaluate_after_search) as evaluate:
+            train_main()
+        self.assertEqual(evaluate.call_count, 1)
+        report = json.loads((self.split.parent / "test_results.json").read_text(encoding="utf-8"))
+        self.assertGreater(report["bce"], 0)
+        self.assertIn("recall@15", report["recommendations"]["metrics"])
+        self.assertFalse((self.split.parent / "bias_only_model.pth").exists())
+        self.assertFalse((self.split.parent / "bias_only_model.json").exists())
+        self.assertNotIn("bias_only", report)
+        self.assertIn("without_embeddings", report)
+        self.assertIn("Validation without embeddings", output.getvalue())
+        self.assertIn('"bce":', output.getvalue())
+        self.assertIn('"ndcg@15":', output.getvalue())
 
     def test_same_size_changed_mappings_are_rejected(self):
         self.train()
@@ -96,7 +154,7 @@ class SavedCFSplitTests(unittest.TestCase):
         shutil.copyfile(self.split, copy)
         load_cf_split(copy, expected_sha256=metadata["split_sha256"])
         saved = torch.load(copy, weights_only=True)
-        saved["test"][2][0] = 1
+        saved["test"][2][0] = 0
         torch.save(saved, copy)
         with self.assertRaisesRegex(ValueError, "split fingerprint"):
             load_cf_split(copy, expected_sha256=metadata["split_sha256"])
@@ -121,17 +179,18 @@ class SavedCFSplitTests(unittest.TestCase):
             train_main()
         self.assertTrue(self.split.exists())
         self.assertFalse(self.checkpoint.exists())
+        self.assertFalse((self.split.parent / "test_results.json").exists())
 
     def test_training_records_code_settings_and_split_identity(self):
         settings = {"lr": 0.02, "k_factor": 2, "weight_decay": 0.001, "seed": 7,
-                    "ranking_k": 2, "relevance_threshold": 3.5}
+                    "ranking_k": 2, "negative_ratio": 4}
         with patch("sys.argv", self.train_args()), redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
                 patch.dict("src.training.train_cf.TRAINING_CONFIG", settings):
             train_main()
         metadata = json.loads(self.checkpoint.with_suffix(".json").read_text(encoding="utf-8"))
         for key, value in {"epochs": 1, "best_epoch": 1, "lr": 0.02, "k_factor": 2,
                            "weight_decay": 0.001, "seed": 7, "batch_size": 4,
-                           "ranking_k": 2, "relevance_threshold": 3.5}.items():
+                           "ranking_k": 2, "negative_ratio": 4}.items():
             self.assertEqual(metadata[key], value)
         self.assertEqual(metadata["data"]["split_sha256"], file_sha256(self.split))
 

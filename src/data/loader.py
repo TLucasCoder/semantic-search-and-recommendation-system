@@ -1,20 +1,18 @@
 from collections import defaultdict, Counter
-from argparse import ArgumentParser
 from pathlib import Path
 import hashlib
-import numpy as np
 import json
 import torch 
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm.auto import tqdm
 '''
     Inputs:
-    - CF interactions.jsonl: user/item indices, ratings, timestamps
+    - CF interactions.jsonl: user/item indices and timestamps (ratings ignored)
     - CF users.jsonl and items.jsonl: ID mappings
     - Catalogue metadata: titles, descriptions, other product fields
 
     Outputs:
-    - Sparse user-item matrix
+    - Observed-only binary interaction loaders, split chronologically
     - User and item ID mappings
     - Item metadata aligned with the matrix's item columns
 '''
@@ -70,6 +68,7 @@ def save_cf_split(data, path, input_users=Default_users, input_items=Default_ite
         "train_ratio": train_ratio, "val_ratio": val_ratio,
         "num_users": num_users, "num_items": num_items,
         "min_user_interactions": info.get("min_user_interactions", 0),
+        "interaction_type": "implicit", "positive_label": 1,
     }
     if user_mapping is not None:
         metadata.update(source_input_users=str(source_users), source_users_sha256=file_sha256(source_users),
@@ -91,6 +90,8 @@ def load_cf_split(path, batch_size=1024, expected_sha256=None):
     if expected_sha256 is not None and file_sha256(path) != expected_sha256:
         raise ValueError("Saved split does not match the checkpoint's split fingerprint.")
     saved = torch.load(path, map_location="cpu", weights_only=True)
+    if saved["metadata"].get("interaction_type") != "implicit":
+        raise ValueError("This is an explicit-rating split; prepare a new implicit split from the unchanged dataset.")
     loaders = tuple(DataLoader(TensorDataset(*saved[name]), batch_size=batch_size,
                                shuffle=False) for name in ("train", "validation", "test"))
     loaders[0].dataset.cf_metadata = {"popularity_counts": saved.get("popularity_counts"),
@@ -134,20 +135,6 @@ def load_catalogue(source: Path = Default_metadata) -> tuple[list[str], list[str
     return item_ids, documents, metadata
 
 
-# load data from a file and return a list of lines
-def data_loader(source: Path) -> np.ndarray:
-    data = []
-    with open(source, 'r') as f:
-        for line in f:
-            entity = json.loads(line).get("parent_asin")
-            if isinstance(entity, str) and entity.strip():
-                data.append(entity.strip())
-
-    return np.array(data)
-
-
-
-
 def split_interactions(interactions, train_ratio=0.8, val_ratio=0.1):
     """Split globally by time, keeping equal timestamps in the same partition.
 
@@ -176,8 +163,8 @@ def split_interactions(interactions, train_ratio=0.8, val_ratio=0.1):
 
 
 def interaction_examples(rows):
-    """Convert prepared interaction records into the trainer's labeled tuples."""
-    return [(row["user_index"], row["item_index"], row["rating"]) for row in rows]
+    """Every recorded review is an observed purchase, regardless of rating."""
+    return [(row["user_index"], row["item_index"], 1.0) for row in rows]
 
 
 def load_cf_data(
@@ -189,12 +176,13 @@ def load_cf_data(
     batch_size: int = 1024,
     min_user_interactions: int | None = None,
 ):
-    """Read prepared MF data and return batched loaders and embedding sizes.
+    """Read observed purchases and return batched loaders and embedding sizes.
 
     Interaction records default to interactions.jsonl beside the items file.
     Users need MIN_USER_INTERACTIONS training rows (prepared data is deduplicated).
     Filtering preserves the original time boundaries and compacts user indices.
     A threshold of 0 retains the original unfiltered mappings.
+    Ratings are ignored; all labels are 1. Negatives are sampled during training.
     """
     
 
@@ -260,12 +248,11 @@ def load_cf_data(
     items = read_rows(items_path)
 
     def make_loader(rows, name, shuffle=False):
-        tensors = []
-        fields = (("user_index", torch.long), ("item_index", torch.long),
-                  ("rating", torch.float32))
-        for field, dtype in tqdm(fields, desc=f"Building {name} tensors", unit="tensor"):
-            tensors.append(torch.tensor([row[field] for row in rows], dtype=dtype))
-        dataset = TensorDataset(*tensors)
+        dataset = TensorDataset(
+            torch.tensor([row["user_index"] for row in rows], dtype=torch.long),
+            torch.tensor([row["item_index"] for row in rows], dtype=torch.long),
+            torch.ones(len(rows), dtype=torch.float32),
+        )
         return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
 
     loaders = (

@@ -27,8 +27,7 @@ def ranking_metrics(ranked_ids, relevant, k=15):
     }
 
 
-def evaluate(recommender, train_loader, validation_loader, test_loader, k=15,
-             relevance_threshold=3):
+def evaluate(recommender, train_loader, validation_loader, test_loader, k=15):
     """Macro-average top-k metrics over users with relevant unseen test products.
 
     Exclude all training/validation history. Relevant untrained test items count
@@ -36,22 +35,22 @@ def evaluate(recommender, train_loader, validation_loader, test_loader, k=15,
     """
     if isinstance(k, bool) or not isinstance(k, int) or k < 1:
         raise ValueError("k must be a positive integer.")
-    if not math.isfinite(relevance_threshold) or not 1 <= relevance_threshold <= 5:
-        raise ValueError("relevance_threshold must be a finite rating from 1 to 5.")
     history, positives = defaultdict(set), defaultdict(set)
     saved_counts = getattr(getattr(train_loader, "dataset", None), "cf_metadata", {}).get("popularity_counts")
     popularity = Counter(saved_counts or {})
     for loader in (train_loader, validation_loader):
-        for users, items, _ in loader:
+        for users, items, labels in loader:
+            if any(label != 1 for label in labels.tolist()):
+                raise ValueError("Observed history must contain implicit labels of 1.")
             if loader is train_loader and saved_counts is None:
                 popularity.update(items.tolist())
             for user, item in zip(users.tolist(), items.tolist()):
                 history[user].add(item)
-    for users, items, ratings in test_loader:
-        for user, item, rating in zip(users.tolist(), items.tolist(), ratings.tolist()):
-            if not math.isfinite(rating) or not 1 <= rating <= 5:
-                raise ValueError("Test ratings must be finite ratings from 1 to 5.")
-            if rating >= relevance_threshold and item not in history[user]:
+    for users, items, labels in test_loader:
+        for user, item, label in zip(users.tolist(), items.tolist(), labels.tolist()):
+            if label != 1:
+                raise ValueError("Test observations must have implicit labels of 1.")
+            if item not in history[user]:
                 positives[user].add(item)
 
     user_ids = {index: user for user, index in recommender.users.items()}
@@ -76,7 +75,7 @@ def evaluate(recommender, train_loader, validation_loader, test_loader, k=15,
         return {metric: value / users for metric, value in totals[name].items()} if users else None
 
     return {
-        "k": k, "relevance_threshold": relevance_threshold,
+        "k": k, "interaction_type": "implicit",
         "users": users, "metrics": average("cf"),
         "popularity": {"users": users, "metrics": average("popularity")},
     }
@@ -90,6 +89,36 @@ def saving_result(result, indent=2, output_path=None):
     print(f"Saved evaluation results to {output_path}.")
 
 
+def evaluate_checkpoint(checkpoint, output_path=None, *, input_users=None, input_items=None,
+                        split_path=None, batch_size=1024, k=15):
+    """Display and save test loss and rankings for the selected checkpoint.
+
+    Use its verified observed-only split. BCE covers observed test purchases;
+    ranking excludes both training and validation history. Call after training
+    or grid search has finished selecting the best validation checkpoint.
+    """
+    from src.data.loader import load_cf_split
+    from src.model.cf_inference import CFRecommender
+    from src.training.train_cf import evaluate_metrics
+
+    checkpoint = Path(checkpoint)
+    recommender = CFRecommender(checkpoint, input_users, input_items)
+    metadata = recommender.data_metadata
+    if metadata is None:
+        raise ValueError("This checkpoint has no saved split identity; its original split cannot be verified.")
+    split_path = Path(split_path if split_path is not None else metadata["split_path"])
+    train, validation, test, num_users, num_items = load_cf_split(
+        split_path, batch_size, expected_sha256=metadata["split_sha256"])
+    if (len(recommender.users), len(recommender.items)) != (num_users, num_items):
+        raise ValueError("Dataset mappings do not match the checkpoint.")
+    result = evaluate_metrics(recommender.model, test, report_groups=True)
+    result.update(evaluate(recommender, train, validation, test, k))
+    result.update(bce_scope="observed_test_purchases", checkpoint=str(checkpoint.resolve()),
+                  split_path=str(split_path.resolve()))
+    saving_result(result, output_path=output_path)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
@@ -98,24 +127,14 @@ def main():
     parser.add_argument("--split_path", type=Path, help="Override saved split; fingerprint must match")
     parser.add_argument("--batch_size", type=int, default=1024)
     parser.add_argument("--k", type=int, default=15)
-    parser.add_argument("--relevance-threshold", type=float, default=3)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
-    from src.data.loader import load_cf_split
-    from src.model.cf_inference import CFRecommender
-
-    recommender = CFRecommender(args.checkpoint, args.input_users, args.input_items)
-    metadata = recommender.data_metadata
-    if metadata is None:
-        parser.error("This checkpoint has no saved split identity; its original split cannot be verified.")
-    split_path = args.split_path if args.split_path is not None else Path(metadata["split_path"])
-    train, validation, test, num_users, num_items = load_cf_split(
-        split_path, args.batch_size, expected_sha256=metadata["split_sha256"])
-    if (len(recommender.users), len(recommender.items)) != (num_users, num_items):
-        raise ValueError("Dataset mappings do not match the checkpoint.")
-    result = evaluate(recommender, train, validation, test, args.k, args.relevance_threshold)
-    result.update(checkpoint=str(args.checkpoint.resolve()), split_path=str(split_path.resolve()))
-    saving_result(result, output_path=args.output)
+    try:
+        evaluate_checkpoint(args.checkpoint, args.output, input_users=args.input_users,
+                            input_items=args.input_items, split_path=args.split_path,
+                            batch_size=args.batch_size, k=args.k)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ class UserFilteringTests(unittest.TestCase):
         self.assertEqual(validation.dataset.tensors[1].tolist(), [11, 10])
         self.assertEqual(test.dataset.tensors[0].tolist(), [1, 0])
         self.assertEqual(test.dataset.tensors[1].tolist(), [11, 12])
-        self.assertEqual((train.dataset.tensors[2] == 1).sum().item(), 5)
+        self.assertEqual((train.dataset.tensors[2] == 1).sum().item(), 21)
         self.assertEqual(train.dataset.cf_metadata["user_filter"]["interactions_before"],
                          {"train": 32, "validation": 4, "test": 4})
         self.assertEqual(self.interactions.read_bytes(), original)
@@ -98,7 +98,7 @@ class UserFilteringTests(unittest.TestCase):
         recommender = CFRecommender(checkpoint)
         self.assertEqual(recommender.users, {"u42": 0, "u99": 1})
         expected = recommender.model(torch.tensor([1]), torch.tensor([1])).item()
-        self.assertAlmostEqual(recommender.predict_rating("u99", "p1"), expected, places=5)
+        self.assertAlmostEqual(recommender.predict_score("u99", "p1"), expected, places=5)
         report = output / "evaluation.json"
         with patch("sys.argv", ["evaluate_cf", "--checkpoint", str(checkpoint), "--output", str(report)]), \
                 patch("src.data.loader.load_cf_data", side_effect=AssertionError("Do not load source data")):

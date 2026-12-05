@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 
 from src.data.loader import Default_items, Default_users, PROJECT_ROOT, file_sha256
-from src.training.train_cf import MatrixFactorisationTrainer
+from src.training.train_cf import model_from_state
 
 
 class CFRecommender:
@@ -46,10 +46,9 @@ class CFRecommender:
             for name, path in (("users", users_path), ("items", items_path)):
                 if file_sha256(path) != metadata[f"{name}_sha256"]:
                     raise ValueError(f"{name} mapping does not match the checkpoint's fingerprint: {path}")
-        num_users, factors = state["user_embedding.weight"].shape
-        num_items = state["item_embedding.weight"].shape[0]
-        self.model = MatrixFactorisationTrainer(num_users, num_items, factors).to(self.device)
-        self.model.load_state_dict(state)
+        num_users = state["user_bias.weight"].shape[0]
+        num_items = state["item_bias.weight"].shape[0]
+        self.model = model_from_state(state).to(self.device)
         self.model.eval()
         self.users = self._mapping(users_path, "user_id", "user_index", num_users)
         self.items = self._mapping(items_path, "parent_asin", "item_index", num_items)
@@ -79,8 +78,8 @@ class CFRecommender:
             return None
 
     @torch.inference_mode()
-    def predict_rating(self, user_id, item_id):
-        """Cold entities contribute no bias or interaction; unknown items raise KeyError."""
+    def predict_score(self, user_id, item_id):
+        """Return a ranking logit; cold entities contribute no bias or interaction."""
         item = self.items[item_id]
         user = self._warm_user(user_id)
         score = self.model.global_mean.clone()
@@ -89,9 +88,13 @@ class CFRecommender:
             score += self.model.item_bias.weight[item, 0]
         if user is not None:
             score += self.model.user_bias.weight[user, 0]
-            if warm_item:
+            if warm_item and self.model.model_type == "matrix_factorisation":
                 score += self.model.user_embedding.weight[user] @ self.model.item_embedding.weight[item]
         return score.item()
+
+    def predict_rating(self, user_id, item_id):
+        """Compatibility alias for predict_score; implicit scores are not ratings."""
+        return self.predict_score(user_id, item_id)
 
     @torch.inference_mode()
     def recommend(self, user_id, k=10, exclude_items=()):

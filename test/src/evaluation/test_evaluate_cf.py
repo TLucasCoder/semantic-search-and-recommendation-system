@@ -51,8 +51,12 @@ class CFEvaluationTests(unittest.TestCase):
             (1, 0, 5), (1, 5, 4), (2, 1, 4), (2, 3, 3), (3, 6, 5),
         ])
 
-    def report(self, threshold=4, k=2):
-        return evaluate(self.recommender, self.train, self.validation, self.test, k, threshold)
+        self.train = loader([(u, i, 1) for batch in self.train for u, i, _ in zip(*batch)])
+        self.validation = loader([(u, i, 1) for batch in self.validation for u, i, _ in zip(*batch)])
+        self.test = loader([(u, i, 1) for batch in self.test for u, i, _ in zip(*batch)])
+
+    def report(self, k=2):
+        return evaluate(self.recommender, self.train, self.validation, self.test, k)
 
     def test_binary_metrics_short_list_and_missing_target(self):
         metrics = ranking_metrics(["miss", "hit"], {"hit", "cold_target"}, k=3)
@@ -66,13 +70,13 @@ class CFEvaluationTests(unittest.TestCase):
         self.assertEqual(report["users"], 4)
         self.assertEqual(report["popularity"]["users"], 4)
         self.assertEqual(len(self.recommender.calls), 4)
-        self.assertAlmostEqual(report["metrics"]["ndcg@2"], 0.75)
-        self.assertEqual(report["metrics"]["recall@2"], 0.75)
-        self.assertEqual(report["metrics"]["precision@2"], 0.5)
+        self.assertAlmostEqual(report["metrics"]["ndcg@2"], (3 + 1 / (1 + 1 / math.log2(3))) / 4)
+        self.assertEqual(report["metrics"]["recall@2"], (2 / 3 + 0.5 + 1 + 1) / 4)
+        self.assertEqual(report["metrics"]["precision@2"], 0.75)
         self.assertEqual(report["metrics"]["hit_rate@2"], 1)
-        self.assertEqual(report["popularity"]["metrics"]["recall@2"], 0.75)
+        self.assertEqual(report["popularity"]["metrics"]["recall@2"], (2 / 3 + 0.5 + 0.5 + 1) / 4)
         self.assertAlmostEqual(report["popularity"]["metrics"]["ndcg@2"],
-                               (2 + 1 / math.log2(3)) / 4)
+                               0.75)
 
     def test_history_excludes_train_and_validation_but_never_test_targets(self):
         self.report()
@@ -91,21 +95,22 @@ class CFEvaluationTests(unittest.TestCase):
             "popularity_counts": {6: 100, 0: 50, 1: 40, 2: 30, 3: 20, 4: 10},
         })
         report = self.report()
-        self.assertEqual(report["metrics"]["recall@2"], 0.75)
-        self.assertEqual(report["popularity"]["metrics"]["recall@2"], 0.375)
+        self.assertEqual(report["metrics"]["recall@2"], (2 / 3 + 0.5 + 1 + 1) / 4)
+        self.assertEqual(report["popularity"]["metrics"]["recall@2"], (1 / 3 + 0.5 + 1 + 0) / 4)
 
     def test_untrained_relevant_products_remain_misses(self):
-        self.test = loader([(0, 5, 5)])
+        self.test = loader([(0, 5, 1)])
         report = self.report()
         self.assertEqual(report["users"], 1)
         self.assertTrue(all(value == 0 for value in report["metrics"].values()))
         self.assertTrue(all(value == 0 for value in report["popularity"]["metrics"].values()))
 
-    def test_threshold_is_inclusive_and_empty_cohorts_are_json_safe(self):
-        self.test = loader([(0, 3, 4)])
+    def test_all_observed_reviews_are_relevant_and_empty_cohorts_are_json_safe(self):
+        self.test = loader([(0, 3, 1)])
         self.assertEqual(self.report()["metrics"]["recall@2"], 1)
         self.recommender.calls.clear()
-        report = self.report(threshold=5)
+        self.test = loader([(0, 0, 1)])  # Already in history.
+        report = self.report()
         self.assertEqual(report["users"], 0)
         self.assertIsNone(report["metrics"])
         self.assertIsNone(report["popularity"]["metrics"])
@@ -113,19 +118,17 @@ class CFEvaluationTests(unittest.TestCase):
         json.dumps(report, allow_nan=False)
 
     def test_duplicate_targets_do_not_inflate_recall(self):
-        self.test = loader([(0, 2, 3), (0, 2, 5), (0, 2, 4)])
-        self.assertEqual(self.report(threshold=5)["metrics"]["recall@2"], 1)
+        self.test = loader([(0, 2, 1), (0, 2, 1), (0, 2, 1)])
+        self.assertEqual(self.report()["metrics"]["recall@2"], 1)
 
-    def test_invalid_parameters_and_ratings(self):
-        for threshold in (float("nan"), float("inf"), 0, 6):
-            with self.subTest(threshold=threshold), self.assertRaises(ValueError):
-                self.report(threshold=threshold)
+    def test_invalid_parameters_and_explicit_labels(self):
         for k in (0, -1, 1.5, True):
             with self.subTest(k=k), self.assertRaises(ValueError):
                 self.report(k=k)
-        self.test = loader([(0, 2, float("nan"))])
-        with self.assertRaisesRegex(ValueError, "Test ratings"):
-            self.report()
+        for value in (float("nan"), 0, 4):
+            self.test = loader([(0, 2, value)])
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "implicit labels"):
+                self.report()
 
     def test_report_can_be_saved_to_separate_output(self):
         with tempfile.TemporaryDirectory() as directory:

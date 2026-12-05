@@ -12,8 +12,9 @@ from torch.utils.data import DataLoader, TensorDataset
 from src.evaluation.evalaute_cf import evaluate
 from src.model.cf_inference import CFRecommender
 from src.training.train_cf import (
-    MatrixFactorisationTrainer, _recommendation_metrics, evaluate_metrics,
-    evaluate_rmse, grid_search, save_model, train_model,
+    BiasOnlyTrainer, MatrixFactorisationTrainer, _recommendation_metrics, evaluate_metrics,
+    embedding_probe, evaluate_test, evaluate_without_embeddings, grid_search, save_model,
+    train_model, sample_negative_interactions, observed_items_by_user,
 )
 
 
@@ -28,8 +29,8 @@ class CFTrainingTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.train = make_loader([(0, 0, 5), (1, 1, 4), (1, 2, 3)])
-        self.validation = make_loader([(0, 1, 4), (2, 1, 5)])
+        self.train = make_loader([(0, 0, 1), (1, 1, 1), (1, 2, 1)])
+        self.validation = make_loader([(0, 1, 1), (2, 1, 1)])
         self.users = self.root / "users.jsonl"
         self.items = self.root / "items.jsonl"
         self.users.write_text("".join(json.dumps({"user_id": f"u{i}", "user_index": i}) + "\n"
@@ -41,19 +42,128 @@ class CFTrainingTests(unittest.TestCase):
             context.__enter__()
             self.addCleanup(context.__exit__, None, None, None)
 
-    def test_each_validation_evaluates_ranking_but_lowest_rmse_selects_saved_weights(self):
+    def test_bias_only_scores_and_rankings_without_latent_factors(self):
+        model = BiasOnlyTrainer(3, 4, global_mean=-1)
+        with torch.no_grad():
+            model.user_bias.weight[:, 0] = torch.tensor([0.5, -0.5, 2.0])
+            model.item_bias.weight[:, 0] = torch.tensor([0.2, 0.8, 0.8, 2.0])
+        self.assertEqual(set(dict(model.named_parameters())), {"user_bias.weight", "item_bias.weight"})
+        scores = model(torch.tensor([0, 1]), torch.tensor([1, 0]))
+        self.assertTrue(torch.allclose(scores, torch.tensor([0.3, -1.3])))
+        model.seen_users[:2] = True
+        model.seen_items[:3] = True
+        for user in (0, 1, 2, None):
+            self.assertEqual(model.recommend_indices(user, k=3)[0], [1, 2, 0])
+            self.assertEqual(model.recommend_indices(user, k=3, exclude_items=[1])[0], [2, 0])
+
+    def test_embedding_probe_supports_bias_only_and_empty_warm_groups(self):
+        bias_stats = embedding_probe(BiasOnlyTrainer(1, 1))
+        self.assertEqual(bias_stats, {"item_bias_std": 0.0})
+        mf_stats = embedding_probe(MatrixFactorisationTrainer(1, 1, k_factor=2))
+        self.assertGreater(mf_stats["user_norm"], 0)
+        self.assertGreater(mf_stats["item_norm"], 0)
+        self.assertIsNone(mf_stats["warm_user_norm"])
+        self.assertIsNone(mf_stats["warm_item_norm"])
+        json.dumps({"bias": bias_stats, "mf": mf_stats}, allow_nan=False)
+
+    def test_bias_only_uses_identical_samples_and_has_separate_checkpoint_and_metrics(self):
+        samples = []
+
+        def sample(*args, **kwargs):
+            loader = sample_negative_interactions(*args, **kwargs)
+            samples.append(tuple(t.clone() for t in loader.dataset.tensors))
+            return loader
+
+        with patch("src.training.train_cf.sample_negative_interactions", side_effect=sample):
+            train_model(self.train, 3, 4, k_factor=2, epochs=2, seed=7,
+                        validation_loader=self.validation, output=self.root)
+            mf_path = self.root / "matrix_factorization_model.pth"
+            mf_bytes = mf_path.read_bytes()
+            baseline = train_model(self.train, 3, 4, epochs=2, seed=7, model_type="bias_only",
+                                   validation_loader=self.validation, output=self.root)
+        for mf_epoch, bias_epoch in zip(samples[:2], samples[2:]):
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(mf_epoch, bias_epoch)))
+        self.assertEqual(mf_path.read_bytes(), mf_bytes)
+        self.assertTrue(torch.any(baseline.user_bias.weight != 0))
+        self.assertTrue(torch.any(baseline.item_bias.weight != 0))
+        bias_path = self.root / "bias_only_model.pth"
+        restored = CFRecommender(bias_path, self.users, self.items)
+        self.assertIsInstance(restored.model, BiasOnlyTrainer)
+        self.assertNotIsInstance(restored.model, MatrixFactorisationTrainer)
+        self.assertAlmostEqual(restored.predict_score("u0", "p1"),
+                               baseline(torch.tensor([0]), torch.tensor([1])).item())
+        self.assertEqual(restored.recommend("u0", k=2)[0]["parent_asin"],
+                         f"p{baseline.recommend_indices(0, k=2)[0][0]}")
+        metadata = json.loads((self.root / "bias_only_model.json").read_text())
+        self.assertEqual(metadata["model"], "bias_only")
+        self.assertIsNone(metadata["k_factor"])
+        self.assertEqual(set(metadata["initial_embeddings"]), {"item_bias_std"})
+        for epoch in metadata["history"]:
+            self.assertIn("item_bias_std", epoch)
+            self.assertNotIn("user_norm", epoch)
+            self.assertNotIn("item_norm", epoch)
+        selected = next(row for row in metadata["history"] if row["epoch"] == metadata["best_epoch"])
+        self.assertEqual(selected["validation_ndcg"], metadata["best_validation_ndcg"])
+        report = evaluate_test(mf_path, self.train, self.validation, self.root / "comparison.json", ranking_k=3)
+        mf = CFRecommender(mf_path, self.users, self.items).model
+        expected = evaluate_without_embeddings(mf, self.validation, report_groups=True,
+                                               train_loader=self.train, ranking_k=3)
+        for key, value in expected.items():
+            self.assertEqual(report["without_embeddings"][key], value)
+        self.assertEqual(json.loads((self.root / "comparison.json").read_text()), report)
+
+    def test_without_embeddings_disables_dot_product_for_loss_and_rankings_and_restores_model(self):
+        model = MatrixFactorisationTrainer(3, 4, k_factor=2)
+        with torch.no_grad():
+            model.user_embedding.weight.zero_()
+            model.item_embedding.weight.zero_()
+            model.user_embedding.weight[0, 0] = 1
+            model.item_embedding.weight[0, 0] = 2
+            model.item_embedding.weight[2, 0] = -0.5
+            model.user_bias.weight.fill_(0.2)
+            model.item_bias.weight[:, 0] = torch.tensor([0.0, 0.1, 0.2, 0.3])
+        model.seen_users[:2] = True
+        model.seen_items[:3] = True
+        train = make_loader([(0, 1, 1), (1, 0, 1), (1, 2, 1)])
+        heldout = make_loader([(0, 2, 1)])
+        before = {key: value.clone() for key, value in model.state_dict().items()}
+        for parameter in model.parameters():
+            parameter.grad = torch.ones_like(parameter)
+        for training in (True, False):
+            model.train(training)
+            full = evaluate_metrics(model, heldout, train_loader=train, ranking_k=1)
+            ablated = evaluate_without_embeddings(model, heldout, train_loader=train, ranking_k=1)
+            self.assertNotEqual(full["bce"], ablated["bce"])
+            self.assertEqual(full["recommendations"]["metrics"]["recall@1"], 0)
+            self.assertEqual(ablated["recommendations"]["metrics"]["recall@1"], 1)
+            self.assertEqual(model.recommend_indices(0, 2, [1])[0], [0, 2])
+            with patch.object(model, "use_embeddings", False):
+                self.assertEqual(model.recommend_indices(0, 2, [1])[0], [2, 0])
+                expected = evaluate_metrics(model, heldout, train_loader=train, ranking_k=1)
+            self.assertEqual(ablated, expected)
+            self.assertTrue(model.use_embeddings)
+            self.assertEqual(model.training, training)
+        for key, value in model.state_dict().items():
+            self.assertTrue(torch.equal(value, before[key]))
+        for parameter in model.parameters():
+            self.assertTrue(torch.equal(parameter.grad, torch.ones_like(parameter)))
+        with patch("src.training.train_cf.evaluate_metrics", side_effect=RuntimeError("evaluation failed")), \
+                self.assertRaisesRegex(RuntimeError, "evaluation failed"):
+            evaluate_without_embeddings(model, heldout)
+        self.assertTrue(model.use_embeddings)
+
+    def test_each_validation_evaluates_ranking_and_highest_ndcg_selects_saved_weights(self):
         states, writes = [], []
 
         def validation_metrics(model, loader, **kwargs):
             self.assertIs(loader, self.validation)
             self.assertIs(kwargs["train_loader"], self.train)
             self.assertEqual(kwargs["ranking_k"], 2)
-            self.assertEqual(kwargs["relevance_threshold"], 3.5)
             result = evaluate_metrics(model, loader, **kwargs)
+            if not model.use_embeddings:
+                return result
             states.append({key: value.clone() for key, value in model.state_dict().items()})
-            # Ranking improves at epoch 3, while RMSE is best at epoch 2.
-            result["rmse"] = (0.9, 0.7, 0.8)[len(states) - 1]
-            result["recommendations"]["metrics"]["ndcg@2"] = len(states) / 10
+            result["recommendations"]["metrics"]["ndcg@2"] = (0.1, 0.7, 0.3)[len(states) - 1]
             return result
 
         def record_save(model, output, metadata):
@@ -66,9 +176,9 @@ class CFTrainingTests(unittest.TestCase):
                 patch("src.training.train_cf.save_model", side_effect=record_save):
             model = train_model(self.train, 3, 4, k_factor=2, epochs=3, lr=0.02,
                                 validation_loader=self.validation, weight_decay=0.001,
-                                seed=7, ranking_k=2, relevance_threshold=3.5, output=self.root)
+                                seed=7, ranking_k=2, output=self.root)
 
-        self.assertEqual(ranking.call_count, 3)
+        self.assertEqual(ranking.call_count, 6)
         self.assertEqual(writes, [1, 2, 2])
         saved = torch.load(self.root / "matrix_factorization_model.pth", weights_only=True)
         metadata = json.loads((self.root / "matrix_factorization_model.json").read_text(encoding="utf-8"))
@@ -78,22 +188,25 @@ class CFTrainingTests(unittest.TestCase):
         self.assertTrue(any(not torch.equal(states[1][key], states[2][key]) for key in states[1]))
         self.assertEqual(saved["training"], {key: value for key, value in metadata.items() if key != "data"})
         self.assertEqual(metadata["best_epoch"], 2)
-        self.assertEqual(metadata["best_validation_rmse"], 0.7)
-        self.assertEqual(metadata["selection_metric"], "validation_rmse")
+        self.assertEqual(metadata["best_validation_ndcg"], 0.7)
+        self.assertEqual(metadata["selection_metric"], "validation_ndcg@2")
         for key, value in {"epochs": 3, "lr": 0.02, "weight_decay": 0.001, "k_factor": 2,
-                           "seed": 7, "batch_size": 2, "ranking_k": 2, "relevance_threshold": 3.5}.items():
+                           "seed": 7, "batch_size": 2, "ranking_k": 2, "negative_ratio": 4}.items():
             self.assertEqual(metadata[key], value)
         self.assertEqual(len(metadata["history"]), 3)
         self.assertEqual(metadata["history"][2]["validation_recommendations"]["metrics"]["ndcg@2"], 0.3)
+        for row in metadata["history"]:
+            self.assertIn("bce", row["validation_without_embeddings"])
+            self.assertIn("ndcg@2", row["validation_without_embeddings"]["recommendations"]["metrics"])
 
     def test_live_validation_ranking_matches_saved_inference_and_keeps_targets_eligible(self):
         model = train_model(self.train, 3, 4, k_factor=2, epochs=2,
                             validation_loader=self.validation, ranking_k=3, output=self.root)
         recommender = CFRecommender(self.root / "matrix_factorization_model.pth", self.users, self.items)
         live = evaluate_metrics(model, self.validation, train_loader=self.train,
-                                ranking_k=3, relevance_threshold=4)["recommendations"]
-        saved = evaluate(recommender, self.train, (), self.validation, 3, 4)
-        for key in ("users", "metrics", "k", "relevance_threshold"):
+                                ranking_k=3)["recommendations"]
+        saved = evaluate(recommender, self.train, (), self.validation, 3)
+        for key in ("users", "metrics", "k", "interaction_type"):
             self.assertEqual(live[key], saved[key])
         self.assertEqual(live["popularity"]["metrics"], saved["popularity"]["metrics"])
         self.assertEqual(live["users"], 2)
@@ -102,7 +215,7 @@ class CFTrainingTests(unittest.TestCase):
         self.assertEqual(live["cold_users"]["users"], 1)
         self.assertEqual(len(model.training_metadata["history"]), 2)
 
-    def test_rating_and_ranking_validation_disable_gradients_and_restore_model_mode(self):
+    def test_binary_and_ranking_validation_disable_gradients_and_restore_model_mode(self):
         model = MatrixFactorisationTrainer(3, 4, k_factor=2, global_mean=4)
         model.seen_users[:2] = True
         model.seen_items[:3] = True
@@ -126,7 +239,7 @@ class CFTrainingTests(unittest.TestCase):
                 result = evaluate_metrics(model, self.validation, train_loader=self.train, ranking_k=3)
             self.assertEqual(model.training, training)
             self.assertTrue(torch.is_grad_enabled())
-            self.assertIn("rmse", result)
+            self.assertIn("bce", result)
             self.assertIn("recommendations", result)
         self.assertTrue(any(name == "ratings" for name, _, _ in observed))
         self.assertTrue(any(name == "ranking" for name, _, _ in observed))
@@ -145,22 +258,22 @@ class CFTrainingTests(unittest.TestCase):
         self.assertTrue(model.training)
         self.assertTrue(torch.is_grad_enabled())
 
-    def test_original_rating_only_validation_does_not_run_recommendation_metrics(self):
+    def test_binary_only_validation_does_not_run_recommendation_metrics(self):
         model = MatrixFactorisationTrainer(3, 4)
         with patch("src.training.train_cf._recommendation_metrics", side_effect=AssertionError("Rating-only call")):
             metrics = evaluate_metrics(model, self.validation, report_groups=True)
-            self.assertEqual(evaluate_rmse(model, self.validation), metrics["rmse"])
+            self.assertGreater(metrics["bce"], 0)
         self.assertNotIn("recommendations", metrics)
         self.assertIn("warm", metrics)
         self.assertIn("cold", metrics)
 
-    def test_validation_without_liked_targets_still_saves_rmse_and_json(self):
-        validation = make_loader([(0, 1, 1), (2, 1, 2)])
+    def test_low_rated_reviews_are_now_observed_purchases(self):
+        validation = make_loader([(0, 1, 1), (2, 1, 1)])
         model = train_model(self.train, 3, 4, epochs=1, validation_loader=validation, output=self.root)
         metadata = json.loads((self.root / "matrix_factorization_model.json").read_text(encoding="utf-8"))
         ranking = metadata["history"][0]["validation_recommendations"]
-        self.assertEqual(ranking["users"], 0)
-        self.assertIsNone(ranking["metrics"])
+        self.assertEqual(ranking["users"], 2)
+        self.assertIsNotNone(ranking["metrics"])
         self.assertEqual(metadata["best_epoch"], 1)
         self.assertFalse(model.training)
         json.dumps(metadata, allow_nan=False)
@@ -173,10 +286,73 @@ class CFTrainingTests(unittest.TestCase):
         results = json.loads((self.root / "results.json").read_text(encoding="utf-8"))
         self.assertEqual(len(results), 2)
         self.assertEqual((metadata["k_factor"], metadata["epochs"], metadata["lr"], metadata["weight_decay"]), best)
-        self.assertEqual(metadata["best_validation_rmse"], results[0]["validation_rmse"])
+        self.assertEqual(metadata["best_validation_ndcg"], results[0]["validation_ndcg"])
         self.assertEqual(metadata["best_epoch"], results[0]["best_epoch"])
         recommender = CFRecommender(self.root / "matrix_factorization_model.pth", self.users, self.items)
-        self.assertAlmostEqual(evaluate_rmse(recommender.model, self.validation), metadata["best_validation_rmse"])
+        self.assertAlmostEqual(evaluate_metrics(recommender.model, self.validation, train_loader=self.train,
+                                                ranking_k=3)["recommendations"]["metrics"]["ndcg@3"],
+                               metadata["best_validation_ndcg"])
+
+
+    def test_uniform_sampler_exact_ratio_exclusions_reproducibility_and_no_mutation(self):
+        original = tuple(t.clone() for t in self.train.dataset.tensors)
+        observed = observed_items_by_user(self.train, self.validation)
+        generator = torch.Generator().manual_seed(17)
+        first = sample_negative_interactions(self.train, 10, observed, generator=generator)
+        second = sample_negative_interactions(self.train, 10, observed, generator=generator)
+        repeated = sample_negative_interactions(self.train, 10, observed,
+                                                generator=torch.Generator().manual_seed(17))
+        users, items, labels = first.dataset.tensors
+        self.assertEqual((int((labels == 1).sum()), int((labels == 0).sum())), (3, 12))
+        for user, item in zip(users[labels == 0].tolist(), items[labels == 0].tolist()):
+            self.assertNotIn(item, observed[user])
+        for user in (0, 1):
+            self.assertEqual(int(((users == user) & (labels == 0)).sum()),
+                             4 * int(((users == user) & (labels == 1)).sum()))
+        self.assertFalse(torch.equal(first.dataset.tensors[1], second.dataset.tensors[1]))
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(first.dataset.tensors, repeated.dataset.tensors)))
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(original, self.train.dataset.tensors)))
+
+    def test_uniform_sampler_distribution_dense_histories_and_validation(self):
+        train = make_loader([(0, 0, 1)] * 2500)
+        epoch = sample_negative_interactions(train, 5, {0: {0, 2}},
+                                             generator=torch.Generator().manual_seed(42))
+        negatives = epoch.dataset.tensors[1][2500:]
+        counts = torch.bincount(negatives, minlength=5)
+        self.assertEqual(counts[[0, 2]].sum().item(), 0)
+        self.assertTrue(all(abs(counts[i].item() - 10000 / 3) < 200 for i in (1, 3, 4)))
+        dense = sample_negative_interactions(make_loader([(0, 0, 1)]), 3, {0: {0, 1}})
+        self.assertEqual(dense.dataset.tensors[1].tolist(), [0, 2, 2, 2, 2])
+        with self.assertRaisesRegex(ValueError, "no unobserved items"):
+            sample_negative_interactions(self.train, 4, {0: {0, 1, 2, 3}})
+        for ratio in (0, -1, True, 1.5):
+            with self.subTest(ratio=ratio), self.assertRaises(ValueError):
+                sample_negative_interactions(self.train, 4, negative_ratio=ratio)
+
+    def test_training_resamples_each_epoch_excludes_all_splits_and_preserves_seen_masks(self):
+        test = make_loader([(0, 2, 1)])
+        sampled = []
+
+        def sample(*args, **kwargs):
+            epoch = sample_negative_interactions(*args, **kwargs)
+            sampled.append(tuple(t.clone() for t in epoch.dataset.tensors))
+            return epoch
+
+        with patch("src.training.train_cf.sample_negative_interactions", side_effect=sample):
+            model = train_model(self.train, 3, 8, epochs=3, validation_loader=self.validation,
+                                test_loader=test, seed=7)
+        self.assertEqual(len(sampled), 3)
+        self.assertFalse(torch.equal(sampled[0][1], sampled[1][1]))
+        for users, items, labels in sampled:
+            self.assertEqual((labels == 0).sum().item(), 12)
+            self.assertFalse(any(user == 0 and item in (0, 1, 2)
+                                 for user, item in zip(users[labels == 0], items[labels == 0])))
+        self.assertEqual(model.seen_users.tolist(), [True, True, False])
+        self.assertEqual(model.seen_items.tolist(), [True, True, True, False, False, False, False, False])
+        self.assertEqual(model.training_metadata["loss"], "BCEWithLogitsLoss")
+        self.assertTrue(model.training_metadata["resample_every_epoch"])
+        for epoch in model.training_metadata["history"]:
+            self.assertEqual((epoch["positive_examples"], epoch["negative_examples"]), (3, 12))
 
 
 if __name__ == "__main__":
