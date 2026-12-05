@@ -171,8 +171,8 @@ class MatrixFactorisationTrainer(BiasOnlyTrainer):
         self.item_embedding = nn.Embedding(num_items, k_factor)
         self.k = k_factor
         self.use_embeddings = True
-        nn.init.normal_(self.user_embedding.weight, std=0.07)
-        nn.init.normal_(self.item_embedding.weight, std=0.07)
+        nn.init.normal_(self.user_embedding.weight, std=0.06)
+        nn.init.normal_(self.item_embedding.weight, std=0.06)
 
     def forward(self, user_indices, item_indices):
         if not self.use_embeddings:
