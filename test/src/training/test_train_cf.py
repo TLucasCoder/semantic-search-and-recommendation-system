@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from itertools import product
 import json
 from pathlib import Path
 import tempfile
@@ -282,10 +283,12 @@ class CFTrainingTests(unittest.TestCase):
     def test_grid_search_saves_the_overall_best_model_and_matching_hyperparameters(self):
         best = grid_search(self.train, 3, 4, k_factors=(1, 2), epochs=2, lr=(0.01,),
                            validation_loader=self.validation, output=self.root, seed=7,
-                           weight_decays=(0.0,), ranking_k=3)
+                           weight_decays=(0.0,), ranking_k=3, popularity_ratio=0.25)
         metadata = json.loads((self.root / "matrix_factorization_model.json").read_text(encoding="utf-8"))
         results = json.loads((self.root / "results.json").read_text(encoding="utf-8"))
         self.assertEqual(len(results), 2)
+        self.assertEqual(metadata["popularity_ratio"], 0.25)
+        self.assertTrue(all(row["popularity_ratio"] == 0.25 for row in results))
         self.assertEqual((metadata["k_factor"], metadata["epochs"], metadata["lr"], metadata["weight_decay"]), best)
         self.assertEqual(metadata["best_validation_ndcg"], results[0]["validation_ndcg"])
         self.assertEqual(metadata["best_epoch"], results[0]["best_epoch"])
@@ -295,7 +298,7 @@ class CFTrainingTests(unittest.TestCase):
                                metadata["best_validation_ndcg"])
 
 
-    def test_uniform_sampler_exact_ratio_exclusions_reproducibility_and_no_mutation(self):
+    def test_hybrid_sampler_exact_ratio_exclusions_reproducibility_and_no_mutation(self):
         original = tuple(t.clone() for t in self.train.dataset.tensors)
         observed = observed_items_by_user(self.train, self.validation)
         generator = torch.Generator().manual_seed(17)
@@ -314,7 +317,7 @@ class CFTrainingTests(unittest.TestCase):
         self.assertTrue(all(torch.equal(a, b) for a, b in zip(first.dataset.tensors, repeated.dataset.tensors)))
         self.assertTrue(all(torch.equal(a, b) for a, b in zip(original, self.train.dataset.tensors)))
 
-    def test_uniform_sampler_distribution_dense_histories_and_validation(self):
+    def test_hybrid_sampler_uniform_fallback_dense_histories_and_validation(self):
         train = make_loader([(0, 0, 1)] * 2500)
         epoch = sample_negative_interactions(train, 5, {0: {0, 2}},
                                              generator=torch.Generator().manual_seed(42))
@@ -329,6 +332,53 @@ class CFTrainingTests(unittest.TestCase):
         for ratio in (0, -1, True, 1.5):
             with self.subTest(ratio=ratio), self.assertRaises(ValueError):
                 sample_negative_interactions(self.train, 4, negative_ratio=ratio)
+
+    def test_hybrid_sampler_mixes_training_popularity_with_uniform_including_odd_totals(self):
+        train = make_loader([(0, 0, 1)] * 2501 + [(1, 1, 1)] * 300
+                            + [(1, 2, 1)] * 100 + [(2, 4, 1)] * 1000)
+        # Item 4 is popular but held out for user 0; item 3 has no purchases.
+        observed = observed_items_by_user(train, make_loader([(0, 4, 1)]))
+        for ratio, popularity_ratio in product((1, 3, 4), (0, 0.25, 0.5, 0.75, 1)):
+            with self.subTest(ratio=ratio, popularity_ratio=popularity_ratio):
+                epoch = sample_negative_interactions(
+                    train, 5, observed, negative_ratio=ratio, pairwise=True,
+                    popularity_ratio=popularity_ratio,
+                    generator=torch.Generator().manual_seed(42))
+                users, positives, negatives = epoch.dataset.tensors
+                selected = users == 0
+                self.assertEqual(selected.sum().item(), 2501 * ratio)
+                self.assertTrue(torch.all(positives[selected] == 0))
+                counts = torch.bincount(negatives[selected], minlength=5)
+                self.assertEqual(counts[[0, 4]].sum().item(), 0)
+                # Eligible popularity is 3:1:0; uniform is 1:1:1.
+                probabilities = {1: popularity_ratio * 0.75 + (1 - popularity_ratio) / 3,
+                                 2: popularity_ratio * 0.25 + (1 - popularity_ratio) / 3,
+                                 3: (1 - popularity_ratio) / 3}
+                if popularity_ratio == 1:
+                    self.assertEqual(counts[3].item(), 0)
+                for item, probability in probabilities.items():
+                    self.assertLess(abs(counts[item].item() - 2501 * ratio * probability), 150)
+
+    def test_popularity_ratio_validation_in_sampling_training_and_grid_search(self):
+        for ratio in (-0.1, 1.1, float("nan"), float("inf"), True, "0.5", None):
+            for entry_point in (sample_negative_interactions, train_model, grid_search):
+                with self.subTest(ratio=ratio, entry_point=entry_point.__name__), \
+                        self.assertRaisesRegex(ValueError, "popularity_ratio"):
+                    if entry_point is sample_negative_interactions:
+                        entry_point(self.train, 4, popularity_ratio=ratio)
+                    else:
+                        entry_point(self.train, 3, 4, popularity_ratio=ratio)
+
+    def test_training_passes_popularity_ratio_to_sampler_and_records_sampling_mode(self):
+        for ratio, mode in ((0, "uniform"), (0.25, "hybrid"), (1, "popularity")):
+            with self.subTest(ratio=ratio), \
+                    patch("src.training.train_cf.sample_negative_interactions",
+                          wraps=sample_negative_interactions) as sampler:
+                model = train_model(self.train, 3, 4, epochs=1, popularity_ratio=ratio)
+                self.assertEqual(sampler.call_args.kwargs["popularity_ratio"], ratio)
+                self.assertEqual(model.training_metadata["popularity_ratio"], ratio)
+                self.assertEqual(model.training_metadata["negative_sampling_popularity_fraction"], ratio)
+                self.assertEqual(model.training_metadata["negative_sampling"], f"{mode}_with_replacement")
 
     def test_bpr_loss_prefers_positive_scores_and_is_stable_at_extreme_margins(self):
         positive = torch.tensor([0.0], requires_grad=True)
@@ -345,7 +395,7 @@ class CFTrainingTests(unittest.TestCase):
         extreme = bpr_loss(torch.tensor([-1000.0, 1000.0]), torch.tensor([1000.0, -1000.0]))
         self.assertTrue(torch.isfinite(extreme))
 
-    def test_pairwise_sampler_pairs_each_purchase_with_four_uniform_unobserved_items(self):
+    def test_pairwise_sampler_pairs_each_purchase_with_four_hybrid_unobserved_items(self):
         observed = observed_items_by_user(self.train, self.validation)
         binary = sample_negative_interactions(self.train, 10, observed,
                                               generator=torch.Generator().manual_seed(17))
@@ -369,6 +419,9 @@ class CFTrainingTests(unittest.TestCase):
         self.assertGreater(criterion.call_count, 0)
         metadata = model.training_metadata
         self.assertEqual(metadata["loss"], "BPR")
+        self.assertEqual(metadata["negative_sampling"], "hybrid_with_replacement")
+        self.assertEqual(metadata["negative_sampling_popularity_fraction"], 0.5)
+        self.assertEqual(metadata["negative_sampling_popularity_source"], "training_positive_counts")
         self.assertNotIn("train_bce", metadata["history"][0])
         self.assertGreater(metadata["history"][0]["train_bpr_loss"], 0)
 

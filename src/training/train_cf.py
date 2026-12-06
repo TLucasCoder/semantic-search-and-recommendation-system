@@ -23,6 +23,7 @@ TRAINING_CONFIG = {
     "seed": 42,
     "ranking_k": 15,
     "negative_ratio": 4,
+    "popularity_ratio": 0.2,  # 0 = uniform, 1 = popularity, values between mix both.
 }
 BATCH_SIZE = 1024
 TRAIN_RATIO = 0.8
@@ -49,16 +50,28 @@ def observed_items_by_user(*loaders):
     return observed
 
 
+def _validate_popularity_ratio(popularity_ratio):
+    if (isinstance(popularity_ratio, bool) or not isinstance(popularity_ratio, (int, float))
+            or not math.isfinite(popularity_ratio) or not 0 <= popularity_ratio <= 1):
+        raise ValueError("popularity_ratio must be a finite number between 0 and 1.")
+
+
 def sample_negative_interactions(train_loader, num_items, observed_items=None,
-                                 negative_ratio=4, generator=None, pairwise=False):
-    """Return one epoch of positives plus uniform unobserved negatives.
+                                 negative_ratio=4, generator=None, pairwise=False,
+                                 popularity_ratio=0.5):
+    """Mix popularity-weighted and uniform negatives using popularity_ratio.
 
     Sample with replacement, per user, to guarantee the requested ratio even
     for dense histories. Pass all split observations to avoid false negatives.
+    Popularity is the item frequency in training positives only. Round the
+    popularity draw count randomly to preserve the requested fraction in
+    expectation. A ratio of 0 is uniform; 1 is popularity only. Fall back to uniform
+    when all unobserved items have zero training popularity.
     The source loader and its tensors are never modified.
     With pairwise=True, return (user, positive_item, negative_item) triples,
     pairing every observed record with exactly negative_ratio sampled items.
     """
+    _validate_popularity_ratio(popularity_ratio)
     if isinstance(negative_ratio, bool) or not isinstance(negative_ratio, int) or negative_ratio < 1:
         raise ValueError("negative_ratio must be a positive integer.")
     if isinstance(num_items, bool) or not isinstance(num_items, int) or num_items < 1:
@@ -74,6 +87,9 @@ def sample_negative_interactions(train_loader, num_items, observed_items=None,
         raise ValueError("Cannot sample an empty training dataset.")
     if not torch.all(labels == 1):
         raise ValueError("Training observations must have implicit labels of 1.")
+    if torch.any((items < 0) | (items >= num_items)):
+        raise ValueError("Observed item index is outside the catalogue.")
+    popularity = torch.bincount(items, minlength=num_items).to(torch.float32)
     observed = defaultdict(set)
     positives_by_user = defaultdict(list)
     for user, item in zip(users.tolist(), items.tolist()):
@@ -89,11 +105,27 @@ def sample_negative_interactions(train_loader, num_items, observed_items=None,
         available = num_items - len(blocked)
         if not available:
             raise ValueError(f"User {user} has no unobserved items; cannot sample negatives at the requested ratio.")
-        # Map uniform ranks in the complement to item IDs without a dense matrix
-        # or rejection loops that can stall for users with very dense histories.
-        ranks = torch.randint(available, (count * negative_ratio,), generator=generator)
+        total = count * negative_ratio
+        expected_popularity_count = total * popularity_ratio
+        popularity_count = math.floor(expected_popularity_count)
+        remainder = expected_popularity_count - popularity_count
+        if remainder:
+            popularity_count += int(torch.rand((), generator=generator).item() < remainder)
+        if popularity_count:
+            weights = popularity.clone()
+            weights[blocked] = 0
+            if not weights.any():
+                popularity_count = 0
+        # Preserve uniform complement sampling without rejection loops, even
+        # for dense histories. Both components exclude all known purchases.
+        ranks = torch.randint(available, (total - popularity_count,), generator=generator)
         offsets = blocked - torch.arange(len(blocked))
         sampled = ranks + torch.searchsorted(offsets, ranks, right=True)
+        if popularity_count:
+            popular = torch.multinomial(weights, popularity_count, replacement=True, generator=generator)
+            sampled = torch.cat((sampled, popular))
+            # Mix the components before pairing negatives with positive records.
+            sampled = sampled[torch.randperm(total, generator=generator)]
         negative_users.append(torch.full_like(sampled, user))
         negative_items.append(sampled)
         if pairwise:
@@ -408,7 +440,8 @@ def evaluate_test(checkpoint, train_loader, test_loader, output_path, ranking_k=
 def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0.001,
                 validation_loader=None, weight_decay=1e-5, seed=42, ranking_k=10,
                 negative_ratio=4, output=None, data_metadata=None, test_loader=None,
-                model_type="matrix_factorisation"):
+                model_type="matrix_factorisation", popularity_ratio=0.5):
+    _validate_popularity_ratio(popularity_ratio)
     if model_type not in ("matrix_factorisation", "bias_only"):
         raise ValueError("model_type must be matrix_factorisation or bias_only.")
     if epochs <= 0:
@@ -453,7 +486,13 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         "loss_formula": "mean(softplus(negative_score - positive_score))",
         "evaluation_diagnostic": "observed_positive_BCE",
         "interaction_type": "implicit", "negative_ratio": negative_ratio,
-        "negative_sampling": "uniform_with_replacement", "resample_every_epoch": True,
+        "negative_sampling": ("uniform_with_replacement" if popularity_ratio == 0 else
+                              "popularity_with_replacement" if popularity_ratio == 1 else
+                              "hybrid_with_replacement"),
+        "popularity_ratio": popularity_ratio,
+        "negative_sampling_popularity_fraction": popularity_ratio,
+        "negative_sampling_popularity_source": "training_positive_counts",
+        "resample_every_epoch": True,
         "negative_exclusion_partitions": ["train"] + (["validation"] if validation_loader is not None else [])
                                          + (["test"] if test_loader is not None else []),
         "epochs": epochs, "k_factor": k_factor if model_type == "matrix_factorisation" else None,
@@ -476,7 +515,8 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         examples_seen = 0
         model.train()
         epoch_loader = sample_negative_interactions(
-            train_loader, num_items, observed, negative_ratio, generator, pairwise=True)
+            train_loader, num_items, observed, negative_ratio, generator, pairwise=True,
+            popularity_ratio=popularity_ratio)
         with tqdm(epoch_loader, desc=f"{model_type} epoch {epoch + 1}/{epochs}", unit="batch") as progress:
             for user_idx, positive_idx, negative_idx in progress:
                 user_idx = user_idx.to(device)
@@ -562,12 +602,13 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
                 lr=(0.001, 0.003), validation_loader=None,
                 output=PROJECT_ROOT / "artifacts/workspace/hyperparameter", seed=42,
                 weight_decays=(0.0, 1e-4, 1e-3), ranking_k=10,
-                negative_ratio=4, data_metadata=None, test_loader=None):
+                negative_ratio=4, data_metadata=None, test_loader=None, popularity_ratio=0.5):
     """Save results; return the best (k, epochs, lr, weight_decay).
 
     results.json is a table of records ordered by descending validation NDCG.
     Test observations are used only as negative exclusions, never for metrics.
     """
+    _validate_popularity_ratio(popularity_ratio)
     if validation_loader is None:
         raise ValueError("Grid search requires a validation loader.")
     k_factors, lr = tuple(k_factors), tuple(lr)
@@ -591,7 +632,8 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
             trained_model = train_model(train_loader, num_users, num_items, k_factor=k_factor,
                                         epochs=epochs, lr=lr_val, validation_loader=validation_loader,
                                         weight_decay=decay, seed=seed, ranking_k=ranking_k,
-                                        negative_ratio=negative_ratio, test_loader=test_loader)
+                                        negative_ratio=negative_ratio, test_loader=test_loader,
+                                        popularity_ratio=popularity_ratio)
             metrics = evaluate_metrics(trained_model, validation_loader, train_loader=train_loader,
                                        ranking_k=ranking_k)
             validation_ndcg = metrics.pop("recommendations")["metrics"][f"ndcg@{ranking_k}"]
@@ -601,6 +643,7 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
                 "lr": lr_val,
                 "weight_decay": decay,
                 "seed": seed,
+                "popularity_ratio": popularity_ratio,
                 "best_epoch": trained_model.training_metadata["best_epoch"],
                 "validation_ndcg": validation_ndcg,
                 **{f"validation_{name}": value if math.isfinite(value) else None
@@ -666,6 +709,7 @@ def main() -> None:
                     validation_loader=validation_loader, output=args.output,
                     seed=TRAINING_CONFIG["seed"], ranking_k=TRAINING_CONFIG["ranking_k"],
                     negative_ratio=TRAINING_CONFIG["negative_ratio"], test_loader=test_loader,
+                    popularity_ratio=TRAINING_CONFIG["popularity_ratio"],
                     data_metadata=data_metadata, **GRID_SEARCH_CONFIG)
     else:
         train_model(train_loader, num_users, num_items, validation_loader=validation_loader,

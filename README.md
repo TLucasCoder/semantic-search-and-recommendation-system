@@ -10,7 +10,7 @@ A prototype using Amazon Electronics metadata and reviews for TF-IDF product sea
 - **Without-embeddings comparison:** evaluate the same MF model with its latent dot product disabled, keeping its learned global offset and user/item biases. This comparison performs no additional training. Existing bias-only checkpoints remain available for historical comparisons.
 - **User filtering:** retain users meeting a minimum training-interaction count, compact their indices, and preserve the original chronological split boundaries.
 - **Implicit interactions:** every recorded review is an observed purchase (`1`), regardless of its rating. Unobserved pairs supply negative labels (`0`); confidence and satisfaction are not encoded. Source datasets remain unchanged.
-- **Negative sampling:** `sample_negative_interactions` in `src/training/train_cf.py` uniformly resamples four negatives per training positive every epoch, with replacement. For BPR, each observed purchase forms four `(user, positive_item, negative_item)` training triples. All known purchases across train/validation/test are excluded from negatives. A user with no unobserved items raises an error.
+- **Negative sampling:** `sample_negative_interactions` in `src/training/train_cf.py` resamples four negatives per training positive every epoch, with replacement. `popularity_ratio` controls the fraction weighted by item frequency in training positives; the remainder uses uniform sampling. The default is `0.5` (50/50), `0.0` is all uniform, and `1.0` is all popularity-weighted. Draw counts are split per user with random rounding for fractional counts. If no unobserved item has training popularity, sampling falls back to uniform. For BPR, each observed purchase forms four `(user, positive_item, negative_item)` training triples. All known purchases across train/validation/test are excluded from negatives. A user with no unobserved items raises an error.
 - **Validation:** BCE and ranking metrics for MF with and without embeddings, plus popularity ranking metrics, are displayed and saved every epoch under `no_grad()`. Highest full-MF validation NDCG selects the saved model; all held-out reviews are relevant.
 - **Evaluation:** after training (or grid search), the selected checkpoint's test BCE, Brier score, and NDCG/recall/precision/hit rate against a popularity baseline are displayed and saved using its verified split.
 - **API:** FastAPI endpoints for search, similar products, user recommendations, and health checks.
@@ -50,7 +50,7 @@ python -m src.training.train_cf --output artifacts/workspace/matrix_factorizatio
 python -m src.evaluation.evalaute_cf
 ```
 
-Edit `TRAINING_CONFIG` in `src/training/train_cf.py` for hyperparameters, and `MIN_USER_INTERACTIONS` in `src/data/loader.py` for the history threshold. Set `negative_ratio` (default `4`) and `seed` in `TRAINING_CONFIG` to control sampling. Training input paths remain configurable. Add `--prepare_split_only` to prepare CF data without training.
+Edit `TRAINING_CONFIG` in `src/training/train_cf.py` for hyperparameters, and `MIN_USER_INTERACTIONS` in `src/data/loader.py` for the history threshold. Set `negative_ratio` (default `4`), `popularity_ratio` (default `0.5`, range `0.0`–`1.0`), and `seed` in `TRAINING_CONFIG` to control sampling. The popularity ratio also applies when running `--grid_search` and is saved in model metadata and grid results. Training input paths remain configurable. Add `--prepare_split_only` to prepare CF data without training.
 
 The CF output directory contains:
 
