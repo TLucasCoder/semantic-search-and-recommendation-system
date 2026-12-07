@@ -1,8 +1,12 @@
+"""Shared CF sampling, BPR training, checkpoint selection, and grid search."""
+
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
 from pathlib import Path
 from copy import deepcopy
-from itertools import islice, product
+from dataclasses import dataclass
+from typing import Callable
+from itertools import product
 import math
 import json
 import torch
@@ -12,28 +16,20 @@ from tqdm.auto import tqdm
 
 
 from src.data.loader import load_cf_data, save_cf_split, Default_items, Default_users, PROJECT_ROOT
+from src.training import matrix_factorisation, two_tower_nn
+# Preserve imports used by inference, evaluation, and existing callers.
+from src.training.matrix_factorisation import (
+    BATCH_SIZE, TRAINING_CONFIG, GRID_SEARCH_CONFIG,
+    BiasOnlyTrainer, MatrixFactorisationTrainer, BinaryInteractionMetrics,
+    _recommendation_metrics, embedding_probe, evaluate_test, model_from_state,
+)
+from src.training.two_tower_nn import TwoTowerModel
 
-
-# Edit these settings before running: python -m src.training.train_cf
-TRAINING_CONFIG = {
-    "epochs": 10,
-    "k_factor": 32,
-    "lr": 0.001,
-    "weight_decay": 1e-6,
-    "seed": 42,
-    "ranking_k": 15,
-    "negative_ratio": 4,
-    "popularity_ratio": 0.2,  # 0 = uniform, 1 = popularity, values between mix both.
-}
-BATCH_SIZE = 1024
+# Split proportions are shared data settings; model hyperparameters live in
+# each model module. Imported MF settings above preserve existing callers.
 TRAIN_RATIO = 0.8
 VAL_RATIO = 0.1
-
-GRID_SEARCH_CONFIG = {
-    "k_factors": (16, 32, 64),
-    "lr": (0.001, 0.003),
-    "weight_decays": (0.0, 1e-6, 1e-5),
-}
+_DEFAULT = object()
 
 
 def observed_items_by_user(*loaders):
@@ -146,304 +142,104 @@ def bpr_loss(positive_scores, negative_scores):
     return nn.functional.softplus(negative_scores - positive_scores).mean()
 
 
-class BiasOnlyTrainer(nn.Module):
-    """Global log-odds offset plus user/item biases, without latent factors."""
-
-    model_type = "bias_only"
-    checkpoint_name = "bias_only_model"
-
-    def __init__(self, num_users, num_items, global_mean=0.0):
-        super().__init__()
-        self.register_buffer("global_mean", torch.tensor(float(global_mean)))
-        self.register_buffer("seen_users", torch.zeros(num_users, dtype=torch.bool))
-        self.register_buffer("seen_items", torch.zeros(num_items, dtype=torch.bool))
-        self.user_bias = nn.Embedding(num_users, 1)
-        self.item_bias = nn.Embedding(num_items, 1)
-        self.num_items = num_items
-        nn.init.zeros_(self.user_bias.weight)
-        nn.init.zeros_(self.item_bias.weight)
-
-    def forward(self, user_indices, item_indices):
-        return (self.global_mean + self.user_bias(user_indices).squeeze(-1)
-                + self.item_bias(item_indices).squeeze(-1))
-
-    def _item_scores(self, user_index):
-        scores = self.item_bias.weight[:, 0] + self.global_mean
-        if user_index is not None and self.seen_users[user_index].item():
-            scores = scores + self.user_bias.weight[user_index, 0]
-        return scores
-
-    @torch.inference_mode()
-    def recommend_indices(self, user_index, k=10, exclude_items=()):
-        """Rank items with positive training observations; mask prior history."""
-        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
-            raise ValueError("k must be a positive integer.")
-        scores = self._item_scores(user_index)
-        eligible = self.seen_items.clone()
-        eligible[list(exclude_items)] = False
-        indices = torch.where(eligible & torch.isfinite(scores))[0]
-        order = torch.argsort(scores[indices], descending=True, stable=True)[:k]
-        ranked = indices[order]
-        return ranked.tolist(), scores[ranked].tolist()
-
-
-class MatrixFactorisationTrainer(BiasOnlyTrainer):
-    """Add a user/item embedding dot product to the bias-only score.
-
-    global_mean retains its checkpoint key but stores a log-odds offset.
-    Seen masks represent observed training purchases, never sampled negatives.
-    """
-
-    model_type = "matrix_factorisation"
-    checkpoint_name = "matrix_factorization_model"
-
-    def __init__(self, num_users, num_items, k_factor=32, global_mean=0.0):
-        super().__init__(num_users, num_items, global_mean)
-        self.user_embedding = nn.Embedding(num_users, k_factor)
-        self.item_embedding = nn.Embedding(num_items, k_factor)
-        self.k = k_factor
-        self.use_embeddings = True
-        nn.init.normal_(self.user_embedding.weight, std=0.06)
-        nn.init.normal_(self.item_embedding.weight, std=0.06)
-
-    def forward(self, user_indices, item_indices):
-        if not self.use_embeddings:
-            return super().forward(user_indices, item_indices)
-        interaction = (self.user_embedding(user_indices) * self.item_embedding(item_indices)).sum(dim=1)
-        return super().forward(user_indices, item_indices) + interaction
-
-    def _item_scores(self, user_index):
-        scores = super()._item_scores(user_index)
-        if self.use_embeddings and user_index is not None and self.seen_users[user_index].item():
-            scores = scores + self.item_embedding.weight @ self.user_embedding.weight[user_index]
-        return scores
-
-
-def model_from_state(state):
-    """Restore either model while preserving compatibility with existing MF weights."""
-    num_users = state["user_bias.weight"].shape[0]
-    num_items = state["item_bias.weight"].shape[0]
-    if "user_embedding.weight" in state:
-        model = MatrixFactorisationTrainer(num_users, num_items, state["user_embedding.weight"].shape[1])
-    else:
-        model = BiasOnlyTrainer(num_users, num_items)
-    model.load_state_dict(state)
-    return model
-
-
-class BinaryInteractionMetrics:
-    """Accumulate unweighted binary loss and probability diagnostics."""
-
-    def __init__(self):
-        self.count = 0
-        self.loss = self.squared_error = self.probability_sum = 0.0
-
-    def update(self, logits, targets):
-        if not torch.all((targets == 0) | (targets == 1)):
-            raise ValueError("Interaction labels must be binary (0 or 1).")
-        self.count += targets.numel()
-        self.loss += nn.functional.binary_cross_entropy_with_logits(logits, targets, reduction="sum").item()
-        probabilities = logits.sigmoid()
-        self.squared_error += (probabilities - targets).square().sum().item()
-        self.probability_sum += probabilities.sum().item()
-
-    def result(self):
-        if not self.count:
-            return {"count": 0}
-        return {"count": self.count, "bce": self.loss / self.count,
-                "brier_score": self.squared_error / self.count,
-                "prediction_mean": self.probability_sum / self.count}
-
-
-@torch.no_grad()
-def _recommendation_metrics(model, train_loader, positives, k):
-    """Validate recommendations against held-out purchases, excluding training history."""
-    history = defaultdict(set)
-    saved_counts = getattr(train_loader.dataset, "cf_metadata", {}).get("popularity_counts")
-    popularity, training_counts = Counter(saved_counts or {}), Counter()
-    for users, items, _ in train_loader:
-        if saved_counts is None:
-            popularity.update(items.tolist())
-        training_counts.update(users.tolist())
-        for user, item in zip(users.tolist(), items.tolist()):
-            history[user].add(item)
-
-    trained_items = model.seen_items.tolist()
-    warm_users = model.seen_users.tolist()
-    popular_items = sorted((i for i, seen in enumerate(trained_items) if seen),
-                           key=lambda i: (-popularity[i], i))
-    totals = {name: defaultdict(Counter) for name in ("cf", "popularity")}
-    counts, coverage = Counter(), defaultdict(Counter)
-    discounts = [1 / math.log2(rank + 2) for rank in range(k)]
-
-    def accumulate(rankings, relevant, eligible, groups):
-        for group in groups:
-            counts[group] += 1
-            coverage[group].update(relevant_items=len(relevant),
-                                   recommendable_relevant_items=len(eligible),
-                                   recall_ceiling=min(k, len(eligible)) / len(relevant))
-        for name, ranked in rankings.items():
-            hits = [item in relevant for item in ranked[:k]]
-            metrics = {
-                f"ndcg@{k}": sum(hit * d for hit, d in zip(hits, discounts)) /
-                              sum(discounts[:min(k, len(relevant))]),
-                f"recall@{k}": sum(hits) / len(relevant),
-                f"precision@{k}": sum(hits) / k,
-                f"hit_rate@{k}": float(any(hits)),
-            }
-            for group in groups:
-                totals[name][group].update(metrics)
-
-    for user, items in positives.items():
-        relevant = items - history[user]
-        if not relevant:
-            continue
-        eligible = {item for item in relevant if trained_items[item]}
-        ranked, _ = model.recommend_indices(user, k, history[user])
-        popular = list(islice((item for item in popular_items if item not in history[user]), k))
-        rankings = {"cf": ranked, "popularity": popular}
-        count = training_counts[user]
-        bucket = "0" if count == 0 else "1" if count == 1 else "2-4" if count < 5 else "5+"
-        groups = ("all", "warm_users" if warm_users[user] else "cold_users", f"history_{bucket}")
-        accumulate(rankings, relevant, eligible, groups)
-        if warm_users[user] and eligible:
-            accumulate(rankings, eligible, eligible, ("warm_users_warm_items",))
-
-    def summary(name, group):
-        count, covered = counts[group], coverage[group]
-        relevant = covered["relevant_items"]
-        return {
-            "users": count,
-            "metrics": {key: value / count for key, value in totals[name][group].items()} if count else None,
-            "coverage": {
-                "relevant_items": relevant,
-                "recommendable_relevant_items": covered["recommendable_relevant_items"],
-                "recommendable_relevant_fraction": covered["recommendable_relevant_items"] / relevant
-                                                  if relevant else None,
-                f"catalogue_recall_ceiling@{k}": covered["recall_ceiling"] / count if count else None,
-            },
-        }
-
-    def model_summary(name):
-        return {
-            **summary(name, "all"),
-            **{group: summary(name, group) for group in
-               ("warm_users", "cold_users", "warm_users_warm_items")},
-            "by_training_history": {bucket: summary(name, f"history_{bucket}")
-                                    for bucket in ("0", "1", "2-4", "5+")},
-        }
-
-    return {"k": k, "interaction_type": "implicit", **model_summary("cf"),
-            "popularity": model_summary("popularity")}
-
-
-@torch.no_grad()
 def evaluate_metrics(model, data_loader, report_groups=False, train_loader=None, ranking_k=10):
-    """Evaluate binary labels and optionally full-catalogue purchase rankings.
-
-    Saved validation/test splits contain positives only, so their BCE describes
-    observed purchases only. Checkpoint selection uses ranking NDCG instead.
-    """
-    if isinstance(ranking_k, bool) or not isinstance(ranking_k, int) or ranking_k < 1:
-        raise ValueError("ranking_k must be a positive integer.")
-    device = next(model.parameters()).device
-    overall, warm, cold = (BinaryInteractionMetrics() for _ in range(3))
-    positives = defaultdict(set)
-    was_training = model.training
-    model.eval()
-    try:
-        for user_idx, item_idx, labels in data_loader:
-            user_idx, item_idx, labels = (tensor.to(device) for tensor in (user_idx, item_idx, labels))
-            predictions = model(user_idx, item_idx)
-            overall.update(predictions, labels)
-            if report_groups:
-                mask = model.seen_users[user_idx] & model.seen_items[item_idx]
-                warm.update(predictions[mask], labels[mask])
-                cold.update(predictions[~mask], labels[~mask])
-            if train_loader is not None:
-                for user, item, value in zip(user_idx.tolist(), item_idx.tolist(), labels.tolist()):
-                    if value == 1:
-                        positives[user].add(item)
-        if not overall.count:
-            raise ValueError("Cannot evaluate an empty dataset.")
-        result = overall.result()
-        if report_groups:
-            result.update(warm=warm.result(), cold=cold.result())
-        if train_loader is not None:
-            result["recommendations"] = _recommendation_metrics(model, train_loader, positives, ranking_k)
-        return result
-    finally:
-        model.train(was_training)
+    """Compatibility entry point; metric implementations live with the MF model."""
+    return matrix_factorisation.evaluate_metrics(
+        model, data_loader, report_groups=report_groups, train_loader=train_loader,
+        ranking_k=ranking_k, recommendation_metrics=_recommendation_metrics)
 
 
 def evaluate_without_embeddings(model, data_loader, report_groups=False, train_loader=None, ranking_k=10):
-    """Evaluate the same learned MF biases with the latent dot product disabled.
+    """Compatibility entry point for the MF comparison."""
+    return matrix_factorisation.evaluate_without_embeddings(
+        model, data_loader, report_groups=report_groups, train_loader=train_loader,
+        ranking_k=ranking_k, evaluator=evaluate_metrics)
 
-    Restore the embedding flag even if evaluation fails. No weights, gradients,
-    or optimizer state are changed by this comparison.
+
+@dataclass(frozen=True)
+class ModelBackend:
+    """Model-specific hooks used by the shared BPR training loop.
+
+    Factories accept (num_users, num_items, k_factor, global_mean) and return
+    an nn.Module with seen_users/seen_items buffers and a checkpoint_name.
+    Evaluators return BCE and recommendations with metrics, users, and a
+    popularity baseline. Diagnostics return a JSON-serializable dictionary.
+    Register additional models in MODEL_BACKENDS, then pass their key as
+    model_type to train_model or grid_search. MF remains the default.
+    Each backend supplies its own training and grid-search configuration; explicit
+    function arguments override them.
     """
-    previous = model.use_embeddings
-    model.use_embeddings = False
-    try:
-        return evaluate_metrics(model, data_loader, report_groups=report_groups,
-                                train_loader=train_loader, ranking_k=ranking_k)
-    finally:
-        model.use_embeddings = previous
+
+    create_model: Callable
+    evaluate: Callable
+    diagnostics: Callable
+    training_config: dict
+    grid_search_config: dict
+    checkpoint_name: str
+    display_name: str
+    batch_size: int | None = None
+    compare: Callable | None = None
+    comparison_name: str = "without_embeddings"
+    uses_k_factor: bool = True
 
 
-@torch.no_grad()
-def embedding_probe(model):
-    """Report shared bias diagnostics, plus latent norms for MF models only."""
-    diagnostics = {"item_bias_std": model.item_bias.weight.std(unbiased=False).item()}
-    if not isinstance(model, MatrixFactorisationTrainer):
-        return diagnostics
-
-    u_emb = model.user_embedding.weight
-    i_emb = model.item_embedding.weight
-
-    diagnostics.update({
-        "user_norm": u_emb.norm(dim=1).mean().item(),
-        "item_norm": i_emb.norm(dim=1).mean().item(),
-        "warm_user_norm": u_emb[model.seen_users]
-            .norm(dim=1).mean().item() if model.seen_users.any().item() else None,
-        "warm_item_norm": i_emb[model.seen_items]
-            .norm(dim=1).mean().item() if model.seen_items.any().item() else None,
-    })
-    return diagnostics
-
-def evaluate_test(checkpoint, train_loader, test_loader, output_path, ranking_k=15):
-    """Evaluate the selected checkpoint with the same method as validation.
-
-    Keep ranking diagnostics under recommendations, including coverage and
-    warm/cold groups. As in validation, exclude only observed training history.
-    """
-    checkpoint, output_path = Path(checkpoint), Path(output_path)
-    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    model = model_from_state(saved["state_dict"])
-    result = evaluate_metrics(model, test_loader, report_groups=True,
-                              train_loader=train_loader, ranking_k=ranking_k)
-    result.update(bce_scope="observed_test_purchases", ranking_history="train",
-                  training_loss=saved.get("training", {}).get("loss"),
-                  checkpoint=str(checkpoint.resolve()))
-    if saved.get("data") is not None:
-        result["split_path"] = saved["data"]["split_path"]
-    result["without_embeddings"] = evaluate_without_embeddings(
-        model, test_loader, report_groups=True, train_loader=train_loader, ranking_k=ranking_k)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    report = json.dumps(result, indent=2, allow_nan=False)
-    output_path.write_text(report + "\n", encoding="utf-8")
-    print(report)
-    print(f"Saved test results to {output_path}.")
-    return result
+MODEL_BACKENDS = {
+    "matrix_factorisation": ModelBackend(
+        create_model=MatrixFactorisationTrainer,
+        evaluate=lambda *args, **kwargs: evaluate_metrics(*args, **kwargs),
+        diagnostics=lambda model: embedding_probe(model),
+        training_config=matrix_factorisation.TRAINING_CONFIG,
+        grid_search_config=matrix_factorisation.GRID_SEARCH_CONFIG,
+        checkpoint_name=MatrixFactorisationTrainer.checkpoint_name,
+        display_name="MF (matrix factorisation)",
+        compare=lambda *args, **kwargs: evaluate_without_embeddings(*args, **kwargs),
+    ),
+    "bias_only": ModelBackend(
+        create_model=lambda num_users, num_items, k_factor, global_mean: BiasOnlyTrainer(
+            num_users, num_items, global_mean),
+        evaluate=lambda *args, **kwargs: evaluate_metrics(*args, **kwargs),
+        diagnostics=lambda model: embedding_probe(model),
+        training_config=matrix_factorisation.BIAS_ONLY_TRAINING_CONFIG,
+        grid_search_config=matrix_factorisation.BIAS_ONLY_GRID_SEARCH_CONFIG,
+        checkpoint_name=BiasOnlyTrainer.checkpoint_name,
+        display_name="Bias only",
+        uses_k_factor=False,
+    ),
+    "two_tower_nn": ModelBackend(
+        create_model=lambda num_users, num_items, k_factor, global_mean: TwoTowerModel(
+            num_users, num_items, k_factor, global_mean=global_mean),
+        evaluate=lambda *args, **kwargs: evaluate_metrics(*args, **kwargs),
+        diagnostics=two_tower_nn.embedding_probe,
+        training_config=two_tower_nn.TRAINING_CONFIG,
+        grid_search_config=two_tower_nn.GRID_SEARCH_CONFIG,
+        checkpoint_name=TwoTowerModel.checkpoint_name,
+        display_name="NN (two-tower)",
+        batch_size=two_tower_nn.BATCH_SIZE,
+    ),
+}
 
 
-def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0.001,
-                validation_loader=None, weight_decay=1e-5, seed=42, ranking_k=10,
-                negative_ratio=4, output=None, data_metadata=None, test_loader=None,
-                model_type="matrix_factorisation", popularity_ratio=0.5):
+MODEL_ALIASES = {"mf": "matrix_factorisation", "nn": "two_tower_nn"}
+
+
+def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, lr=None,
+                validation_loader=None, weight_decay=None, seed=None, ranking_k=None,
+                negative_ratio=None, output=None, data_metadata=None, test_loader=None,
+                model_type="matrix_factorisation", popularity_ratio=_DEFAULT):
+    model_type = MODEL_ALIASES.get(model_type, model_type)
+    if model_type not in MODEL_BACKENDS:
+        raise ValueError(f"model_type must be one of: {', '.join(MODEL_BACKENDS)}.")
+    backend = MODEL_BACKENDS[model_type]
+    config = backend.training_config
+    k_factor = config["k_factor"] if k_factor is None else k_factor
+    epochs = config["epochs"] if epochs is None else epochs
+    lr = config["lr"] if lr is None else lr
+    weight_decay = config["weight_decay"] if weight_decay is None else weight_decay
+    seed = config["seed"] if seed is None else seed
+    ranking_k = config["ranking_k"] if ranking_k is None else ranking_k
+    negative_ratio = config["negative_ratio"] if negative_ratio is None else negative_ratio
+    popularity_ratio = config["popularity_ratio"] if popularity_ratio is _DEFAULT else popularity_ratio
     _validate_popularity_ratio(popularity_ratio)
-    if model_type not in ("matrix_factorisation", "bias_only"):
-        raise ValueError("model_type must be matrix_factorisation or bias_only.")
     if epochs <= 0:
         raise ValueError("epochs must be positive.")
     if not math.isfinite(weight_decay) or weight_decay < 0:
@@ -458,8 +254,9 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
-    model = (BiasOnlyTrainer(num_users, num_items) if model_type == "bias_only"
-             else MatrixFactorisationTrainer(num_users, num_items, k_factor))
+    # The offset cancels in same-user BPR score differences. Each backend
+    # decides how to initialise its model from these shared training settings.
+    model = backend.create_model(num_users, num_items, k_factor, -math.log(negative_ratio))
     # Held-out pairs are used only to exclude known purchases from negatives.
     observed = observed_items_by_user(train_loader, validation_loader, test_loader)
     generator = torch.Generator().manual_seed(seed)
@@ -470,8 +267,6 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         model.seen_items[items] = True
     if not positive_count:
         raise ValueError("Cannot train on an empty dataset.")
-    # Preserve the existing offset; it cancels in same-user BPR score differences.
-    model.global_mean.fill_(-math.log(negative_ratio))
     model.to(device)
 
     optimizer = torch.optim.Adam(
@@ -495,7 +290,7 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         "resample_every_epoch": True,
         "negative_exclusion_partitions": ["train"] + (["validation"] if validation_loader is not None else [])
                                          + (["test"] if test_loader is not None else []),
-        "epochs": epochs, "k_factor": k_factor if model_type == "matrix_factorisation" else None,
+        "epochs": epochs, "k_factor": k_factor if backend.uses_k_factor else None,
         "lr": lr, "weight_decay": weight_decay,
         "optimizer_betas": list(optimizer.defaults["betas"]), "optimizer_eps": optimizer.defaults["eps"],
         "seed": seed, "batch_size": train_loader.batch_size,
@@ -506,8 +301,9 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         "selection_metric": f"validation_ndcg@{ranking_k}", "selection_mode": "max",
         "best_epoch": None, "best_validation_ndcg": None, "history": [],
     }
-    model.training_metadata["initial_embeddings"] = embedding_probe(model)
+    model.training_metadata["initial_embeddings"] = backend.diagnostics(model)
 
+    tqdm.write(f"Training model: {backend.display_name} on {device}")
     tqdm.write(str(model.training_metadata["initial_embeddings"]))
 
     for epoch in range(epochs):
@@ -517,7 +313,7 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
         epoch_loader = sample_negative_interactions(
             train_loader, num_items, observed, negative_ratio, generator, pairwise=True,
             popularity_ratio=popularity_ratio)
-        with tqdm(epoch_loader, desc=f"{model_type} epoch {epoch + 1}/{epochs}", unit="batch") as progress:
+        with tqdm(epoch_loader, desc=f"{backend.display_name} epoch {epoch + 1}/{epochs}", unit="batch") as progress:
             for user_idx, positive_idx, negative_idx in progress:
                 user_idx = user_idx.to(device)
                 positive_idx = positive_idx.to(device)
@@ -541,11 +337,11 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
                          "training_pairs": examples_seen,
                          "positive_examples": positive_count, "negative_examples": positive_count * negative_ratio}
 
-        probe = embedding_probe(model)
+        probe = backend.diagnostics(model)
         epoch_metrics.update(probe)
 
         if validation_loader is not None:
-            validation = evaluate_metrics(model, validation_loader, train_loader=train_loader,
+            validation = backend.evaluate(model, validation_loader, train_loader=train_loader,
                                           ranking_k=ranking_k)
             ranking = validation["recommendations"]
             if not ranking["users"]:
@@ -555,15 +351,16 @@ def train_model(train_loader, num_users, num_items, k_factor=32, epochs=15, lr=0
                 raise ValueError("Validation NDCG is not finite.")
             epoch_metrics.update(validation_bce=validation["bce"], validation_ndcg=validation_ndcg,
                                  validation_recommendations=ranking)
-            if model_type == "matrix_factorisation":
-                without_embeddings = evaluate_without_embeddings(
+            if backend.compare is not None:
+                comparison = backend.compare(
                     model, validation_loader, train_loader=train_loader, ranking_k=ranking_k)
-                epoch_metrics["validation_without_embeddings"] = without_embeddings
+                epoch_metrics[f"validation_{backend.comparison_name}"] = comparison
             tqdm.write(f"{model_type} epoch {epoch + 1}/{epochs}: validation NDCG@{ranking_k}={validation_ndcg:.4f}; "
                        f"CF metrics={ranking['metrics']} ({ranking['users']} users)")
-            if model_type == "matrix_factorisation":
-                tqdm.write(f"  Validation without embeddings: BCE={without_embeddings['bce']:.4f}; "
-                           f"metrics={without_embeddings['recommendations']['metrics']}")
+            if backend.compare is not None:
+                label = backend.comparison_name.replace("_", " ")
+                tqdm.write(f"  Validation {label}: BCE={comparison['bce']:.4f}; "
+                           f"metrics={comparison['recommendations']['metrics']}")
             popularity = ranking["popularity"]
             tqdm.write(f"  Validation popularity baseline: {popularity['metrics']} "
                        f"({popularity['users']} users)")
@@ -598,16 +395,31 @@ def save_model(model, output: Path, data_metadata=None) -> None:
     temporary.replace(output / f"{name}.pth")
     json_temporary.replace(output / f"{name}.json")
 
-def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epochs=10,
-                lr=(0.001, 0.003), validation_loader=None,
-                output=PROJECT_ROOT / "artifacts/workspace/hyperparameter", seed=42,
-                weight_decays=(0.0, 1e-4, 1e-3), ranking_k=10,
-                negative_ratio=4, data_metadata=None, test_loader=None, popularity_ratio=0.5):
+def grid_search(train_loader, num_users, num_items, k_factors=None, epochs=None,
+                lr=None, validation_loader=None,
+                output=PROJECT_ROOT / "artifacts/workspace/hyperparameter", seed=None,
+                weight_decays=None, ranking_k=None,
+                negative_ratio=None, data_metadata=None, test_loader=None, popularity_ratio=_DEFAULT,
+                model_type="matrix_factorisation"):
     """Save results; return the best (k, epochs, lr, weight_decay).
 
     results.json is a table of records ordered by descending validation NDCG.
     Test observations are used only as negative exclusions, never for metrics.
     """
+    model_type = MODEL_ALIASES.get(model_type, model_type)
+    if model_type not in MODEL_BACKENDS:
+        raise ValueError(f"model_type must be one of: {', '.join(MODEL_BACKENDS)}.")
+    backend = MODEL_BACKENDS[model_type]
+    config = backend.training_config
+    grid_config = backend.grid_search_config
+    k_factors = grid_config["k_factors"] if k_factors is None else k_factors
+    epochs = config["epochs"] if epochs is None else epochs
+    lr = grid_config["lr"] if lr is None else lr
+    weight_decays = grid_config["weight_decays"] if weight_decays is None else weight_decays
+    seed = config["seed"] if seed is None else seed
+    ranking_k = config["ranking_k"] if ranking_k is None else ranking_k
+    negative_ratio = config["negative_ratio"] if negative_ratio is None else negative_ratio
+    popularity_ratio = config["popularity_ratio"] if popularity_ratio is _DEFAULT else popularity_ratio
     _validate_popularity_ratio(popularity_ratio)
     if validation_loader is None:
         raise ValueError("Grid search requires a validation loader.")
@@ -633,8 +445,8 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
                                         epochs=epochs, lr=lr_val, validation_loader=validation_loader,
                                         weight_decay=decay, seed=seed, ranking_k=ranking_k,
                                         negative_ratio=negative_ratio, test_loader=test_loader,
-                                        popularity_ratio=popularity_ratio)
-            metrics = evaluate_metrics(trained_model, validation_loader, train_loader=train_loader,
+                                        popularity_ratio=popularity_ratio, model_type=model_type)
+            metrics = backend.evaluate(trained_model, validation_loader, train_loader=train_loader,
                                        ranking_k=ranking_k)
             validation_ndcg = metrics.pop("recommendations")["metrics"][f"ndcg@{ranking_k}"]
             results.append({
@@ -667,6 +479,9 @@ def grid_search(train_loader, num_users, num_items, k_factors=(16, 32, 64), epoc
 
 def main() -> None:
     parser = ArgumentParser()
+    parser.add_argument('--model', '--model_type', type=str.lower, default='mf',
+                        choices=('mf', 'nn', 'matrix_factorisation', 'two_tower_nn'),
+                        help='Train MF (default) or the two-tower NN')
     parser.add_argument('--input_items', type=str, default=Default_items,
                         help='Path to the input items file')
     parser.add_argument('--input_users', type=str, default=Default_users,
@@ -675,12 +490,18 @@ def main() -> None:
                         help='Prepared interactions.jsonl (defaults to the input items directory)')
     parser.add_argument('--grid_search', action='store_true',
                         help='Select hyperparameters on validation, then evaluate the best checkpoint on test')
-    parser.add_argument('--output', type=Path, default=PROJECT_ROOT / "artifacts/workspace/matrix_factorization")
+    parser.add_argument('--output', type=Path,
+                        help='Output directory (defaults to a separate directory for each model)')
     parser.add_argument('--split_path', type=Path,
                         help='Save partitions here (default: <output>/split.pt)')
     parser.add_argument('--prepare_split_only', action='store_true',
                         help='Save the split and exit without training')
     args = parser.parse_args()
+    model_type = MODEL_ALIASES.get(args.model, args.model)
+    backend = MODEL_BACKENDS[model_type]
+    config = backend.training_config
+    if args.output is None:
+        args.output = PROJECT_ROOT / "artifacts/workspace" / backend.checkpoint_name.removesuffix("_model")
     try:
         train_loader, validation_loader, test_loader, num_users, num_items = load_cf_data(
             input_items=args.input_items,
@@ -688,7 +509,7 @@ def main() -> None:
             input_interactions=args.input_interactions,
             train_ratio=TRAIN_RATIO,
             val_ratio=VAL_RATIO,
-            batch_size=BATCH_SIZE,
+            batch_size=backend.batch_size if backend.batch_size is not None else BATCH_SIZE,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))
@@ -705,18 +526,19 @@ def main() -> None:
 
     # Only the training partition contributes to gradient updates.
     if args.grid_search:
-        grid_search(train_loader, num_users, num_items, epochs=TRAINING_CONFIG["epochs"],
+        grid_search(train_loader, num_users, num_items, epochs=config["epochs"],
                     validation_loader=validation_loader, output=args.output,
-                    seed=TRAINING_CONFIG["seed"], ranking_k=TRAINING_CONFIG["ranking_k"],
-                    negative_ratio=TRAINING_CONFIG["negative_ratio"], test_loader=test_loader,
-                    popularity_ratio=TRAINING_CONFIG["popularity_ratio"],
-                    data_metadata=data_metadata, **GRID_SEARCH_CONFIG)
+                    seed=config["seed"], ranking_k=config["ranking_k"],
+                    negative_ratio=config["negative_ratio"], test_loader=test_loader,
+                    popularity_ratio=config["popularity_ratio"], model_type=model_type,
+                    data_metadata=data_metadata, **backend.grid_search_config)
     else:
         train_model(train_loader, num_users, num_items, validation_loader=validation_loader,
-                    output=args.output, data_metadata=data_metadata, test_loader=test_loader, **TRAINING_CONFIG)
+                    output=args.output, data_metadata=data_metadata, test_loader=test_loader,
+                    model_type=model_type, **config)
 
-    evaluate_test(args.output / "matrix_factorization_model.pth", train_loader, test_loader,
-                  args.output / "test_results.json", ranking_k=TRAINING_CONFIG["ranking_k"])
+    evaluate_test(args.output / f"{backend.checkpoint_name}.pth", train_loader, test_loader,
+                  args.output / "test_results.json", ranking_k=config["ranking_k"])
 
 
 if __name__ == "__main__":

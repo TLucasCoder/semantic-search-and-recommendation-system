@@ -420,7 +420,7 @@ class CFTrainingTests(unittest.TestCase):
         metadata = model.training_metadata
         self.assertEqual(metadata["loss"], "BPR")
         self.assertEqual(metadata["negative_sampling"], "hybrid_with_replacement")
-        self.assertEqual(metadata["negative_sampling_popularity_fraction"], 0.5)
+        self.assertEqual(metadata["negative_sampling_popularity_fraction"], 0.2)
         self.assertEqual(metadata["negative_sampling_popularity_source"], "training_positive_counts")
         self.assertNotIn("train_bce", metadata["history"][0])
         self.assertGreater(metadata["history"][0]["train_bpr_loss"], 0)

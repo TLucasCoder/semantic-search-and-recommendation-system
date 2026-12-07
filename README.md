@@ -47,12 +47,15 @@ Train and evaluate:
 python -m src.training.train_TF-IDF
 python -m src.evaluation.evaluate_tfidf --pool artifacts/workspace/evaluation/tfidf_pool/pool.json --judgments artifacts/workspace/evaluation/tfidf_pool/judgments.csv
 python -m src.training.train_cf --output artifacts/workspace/matrix_factorization_min15
+python -m src.training.train_cf --model nn
 python -m src.evaluation.evalaute_cf
 ```
 
-Edit `TRAINING_CONFIG` in `src/training/train_cf.py` for hyperparameters, and `MIN_USER_INTERACTIONS` in `src/data/loader.py` for the history threshold. Set `negative_ratio` (default `4`), `popularity_ratio` (default `0.5`, range `0.0`–`1.0`), and `seed` in `TRAINING_CONFIG` to control sampling. The popularity ratio also applies when running `--grid_search` and is saved in model metadata and grid results. Training input paths remain configurable. Add `--prepare_split_only` to prepare CF data without training.
+Edit `TRAINING_CONFIG`, `GRID_SEARCH_CONFIG`, and `BATCH_SIZE` in `src/training/matrix_factorisation.py` or `src/training/two_tower_nn.py` for the chosen model. Edit `MIN_USER_INTERACTIONS` in `src/data/loader.py` for the history threshold. Set `negative_ratio` (currently `4`), `popularity_ratio` (currently `0.2`, range `0.0` to `1.0`), and `seed` in the model config to control sampling. These settings are recorded in model metadata and also apply to grid search. Add `--prepare_split_only` to prepare CF data without training.
 
-The CF output directory contains:
+Choose `--model mf` (the default) or `--model nn` for the two-tower neural model. Tqdm displays the active model and epoch. Without `--output`, MF writes to `artifacts/workspace/matrix_factorization` and NN writes to `artifacts/workspace/two_tower_nn`. Both options support `--grid_search` and use their own configuration. NN checkpoints are named `two_tower_nn_model.pth` and `two_tower_nn_model.json`.
+
+The MF output directory contains:
 
 ```text
 matrix_factorization_model.pth   # Best checkpoint
@@ -62,7 +65,7 @@ split.users.jsonl                # Compact user mapping
 test_results.json                # MF with/without embeddings: test BCE and ranking metrics
 ```
 
-Training calls `evaluate_test` in `src/training/train_cf.py` once after checkpoint selection and writes `<output>/test_results.json`. It uses the same `evaluate_metrics` and training-history exclusions as validation. Full MF results are at the top level; the same checkpoint evaluated without its latent dot product is under `without_embeddings`. Both include BCE and `recommendations` with coverage and warm/cold groups. Per-epoch validation comparisons are saved as `history[].validation_without_embeddings` in the model JSON. The training command and grid search train only MF. The separate offline evaluator defaults to `matrix_factorization_min15`, writes `artifacts/workspace/evaluation/cf_results.json`, and excludes both training and validation history. Use `--checkpoint` for another run; align evaluation K and history exclusions when comparing results. Existing rating checkpoints require retraining for the implicit objective; regenerate saved splits from the unchanged prepared data. Frozen v1 source and artifacts retain their original rating semantics.
+Training calls `evaluate_test` in `src/training/train_cf.py` once after checkpoint selection and writes `<output>/test_results.json`. It uses the same `evaluate_metrics` and training-history exclusions as validation. Full MF results are at the top level; the same checkpoint evaluated without its latent dot product is under `without_embeddings`. Both include BCE and `recommendations` with coverage and warm/cold groups. Per-epoch validation comparisons are saved as `history[].validation_without_embeddings` in the model JSON. The training command and grid search support both MF and NN. NN test reports contain BCE and ranking metrics; the embedding ablation comparison applies only to MF. The separate offline evaluator defaults to `matrix_factorization_min15`, writes `artifacts/workspace/evaluation/cf_results.json`, and excludes both training and validation history. Use `--checkpoint` for another run; align evaluation K and history exclusions when comparing results. Existing rating checkpoints require retraining for the implicit objective; regenerate saved splits from the unchanged prepared data. Frozen v1 source and artifacts retain their original rating semantics.
 
 Run tests or start the API:
 

@@ -88,8 +88,10 @@ class CFRecommender:
             score += self.model.item_bias.weight[item, 0]
         if user is not None:
             score += self.model.user_bias.weight[user, 0]
-            if warm_item and self.model.model_type == "matrix_factorisation":
-                score += self.model.user_embedding.weight[user] @ self.model.item_embedding.weight[item]
+            if warm_item:
+                user_tensor = torch.tensor([user], device=self.device)
+                item_tensor = torch.tensor([item], device=self.device)
+                return self.model(user_tensor, item_tensor).item()
         return score.item()
 
     def predict_rating(self, user_id, item_id):
