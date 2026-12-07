@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 
 from src.data.loader import Default_items, Default_users, PROJECT_ROOT, file_sha256
-from src.training.train_cf import model_from_state
+from src.training.matrix_factorisation import model_from_state
 
 
 class CFRecommender:

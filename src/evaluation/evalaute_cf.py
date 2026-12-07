@@ -1,30 +1,16 @@
-"""Evaluate a saved CF checkpoint on its recorded test split."""
+"""Evaluate a saved MF or NN checkpoint on its recorded test split."""
 
 import argparse
 from collections import Counter, defaultdict
 from itertools import islice
 import json
-import math
 from pathlib import Path
+
+from src.training.metrics import evaluate_metrics, ranking_metrics
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CHECKPOINT = PROJECT_ROOT / "artifacts/workspace/matrix_factorization_min15/matrix_factorization_model.pth"
 DEFAULT_OUTPUT = PROJECT_ROOT / "artifacts/workspace/evaluation/cf_results.json"
-
-
-def ranking_metrics(ranked_ids, relevant, k=15):
-    """Binary relevance; precision divides by k even for short result lists."""
-    if isinstance(k, bool) or not isinstance(k, int) or k < 1 or not relevant:
-        raise ValueError("k must be a positive integer and relevant items must be nonempty.")
-    hits = [item in relevant for item in ranked_ids[:k]]
-    discounts = [1 / math.log2(rank + 2) for rank in range(k)]
-    return {
-        f"ndcg@{k}": sum(hit * d for hit, d in zip(hits, discounts)) /
-                     sum(discounts[:min(k, len(relevant))]),
-        f"recall@{k}": sum(hits) / len(relevant),
-        f"precision@{k}": sum(hits) / k,
-        f"hit_rate@{k}": float(any(hits)),
-    }
 
 
 def evaluate(recommender, train_loader, validation_loader, test_loader, k=15):
@@ -99,7 +85,6 @@ def evaluate_checkpoint(checkpoint, output_path=None, *, input_users=None, input
     """
     from src.data.loader import load_cf_split
     from src.model.cf_inference import CFRecommender
-    from src.training.train_cf import evaluate_metrics
 
     checkpoint = Path(checkpoint)
     recommender = CFRecommender(checkpoint, input_users, input_items)

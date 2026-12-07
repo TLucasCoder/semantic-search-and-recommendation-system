@@ -16,12 +16,15 @@ from tqdm.auto import tqdm
 
 
 from src.data.loader import load_cf_data, save_cf_split, Default_items, Default_users, PROJECT_ROOT
+from src.training import metrics as cf_metrics
+from src.training.metrics import (
+    BinaryInteractionMetrics, _recommendation_metrics, evaluate_test,
+)
 from src.training import matrix_factorisation, two_tower_nn
 # Preserve imports used by inference, evaluation, and existing callers.
 from src.training.matrix_factorisation import (
     BATCH_SIZE, TRAINING_CONFIG, GRID_SEARCH_CONFIG,
-    BiasOnlyTrainer, MatrixFactorisationTrainer, BinaryInteractionMetrics,
-    _recommendation_metrics, embedding_probe, evaluate_test, model_from_state,
+    BiasOnlyTrainer, MatrixFactorisationTrainer, embedding_probe, model_from_state,
 )
 from src.training.two_tower_nn import TwoTowerModel
 
@@ -143,15 +146,15 @@ def bpr_loss(positive_scores, negative_scores):
 
 
 def evaluate_metrics(model, data_loader, report_groups=False, train_loader=None, ranking_k=10):
-    """Compatibility entry point; metric implementations live with the MF model."""
-    return matrix_factorisation.evaluate_metrics(
+    """Compatibility entry point for the shared CF evaluator."""
+    return cf_metrics.evaluate_metrics(
         model, data_loader, report_groups=report_groups, train_loader=train_loader,
         ranking_k=ranking_k, recommendation_metrics=_recommendation_metrics)
 
 
 def evaluate_without_embeddings(model, data_loader, report_groups=False, train_loader=None, ranking_k=10):
     """Compatibility entry point for the MF comparison."""
-    return matrix_factorisation.evaluate_without_embeddings(
+    return cf_metrics.evaluate_without_embeddings(
         model, data_loader, report_groups=report_groups, train_loader=train_loader,
         ranking_k=ranking_k, evaluator=evaluate_metrics)
 
