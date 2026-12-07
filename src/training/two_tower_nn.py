@@ -7,21 +7,21 @@ from src.training.matrix_factorisation import BiasOnlyTrainer
 
 
 TRAINING_CONFIG = {
-    "epochs": 10,
+    "epochs": 8,
     "k_factor": 32,
     "lr": 0.001,
-    "weight_decay": 1e-5,
+    "weight_decay": 8e-5,
     "seed": 42,
-    "ranking_k": 10,
+    "ranking_k": 200,
     "negative_ratio": 4,
     "popularity_ratio": 0.2,
 }
 GRID_SEARCH_CONFIG = {
     "k_factors": (16, 32, 64),
     "lr": (0.001, 0.003),
-    "weight_decays": (0.0, 1e-6, 1e-5),
+    "weight_decays": (0.0, 1e-6, 5e-5),
 }
-BATCH_SIZE = 1024
+BATCH_SIZE = 256
 
 
 class TwoTowerModel(BiasOnlyTrainer):

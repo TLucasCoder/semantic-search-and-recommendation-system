@@ -106,7 +106,7 @@ class TwoTowerTrainingTests(unittest.TestCase):
         results = json.loads((self.root / "results.json").read_text())
         self.assertEqual(len(results), 2)
         metadata = json.loads((self.root / "two_tower_nn_model.json").read_text())
-        self.assertEqual(metadata["best_validation_ndcg"], results[0]["validation_ndcg"])
+        self.assertEqual(metadata["best_validation_recall"], results[0]["validation_recall"])
         self.assertTrue((self.root / "test_results.json").exists())
         self.assertFalse((self.root / "matrix_factorization_model.pth").exists())
 

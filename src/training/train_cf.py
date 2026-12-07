@@ -1,4 +1,4 @@
-"""Shared CF sampling, BPR training, checkpoint selection, and grid search."""
+"""CF sampling, retrieval training, and grid search."""
 
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
@@ -21,22 +21,21 @@ from src.training.metrics import (
     BinaryInteractionMetrics, _recommendation_metrics, evaluate_test,
 )
 from src.training import matrix_factorisation, two_tower_nn
-# Preserve imports used by inference, evaluation, and existing callers.
+# Keep existing imports working.
 from src.training.matrix_factorisation import (
     BATCH_SIZE, TRAINING_CONFIG, GRID_SEARCH_CONFIG,
     BiasOnlyTrainer, MatrixFactorisationTrainer, embedding_probe, model_from_state,
 )
 from src.training.two_tower_nn import TwoTowerModel
 
-# Split proportions are shared data settings; model hyperparameters live in
-# each model module. Imported MF settings above preserve existing callers.
+# Shared splits; model settings live in each model module.
 TRAIN_RATIO = 0.8
 VAL_RATIO = 0.1
 _DEFAULT = object()
 
 
 def observed_items_by_user(*loaders):
-    """Collect purchases for exclusion only, including held-out observations."""
+    """Collect all purchases for negative exclusions."""
     observed = defaultdict(set)
     for loader in loaders:
         if loader is None:
@@ -57,20 +56,16 @@ def _validate_popularity_ratio(popularity_ratio):
 
 def sample_negative_interactions(train_loader, num_items, observed_items=None,
                                  negative_ratio=4, generator=None, pairwise=False,
-                                 popularity_ratio=0.5):
-    """Mix popularity-weighted and uniform negatives using popularity_ratio.
+                                 popularity_ratio=0.5, *, grouped=False):
+    """Sample mixed uniform/popularity negatives with replacement.
 
-    Sample with replacement, per user, to guarantee the requested ratio even
-    for dense histories. Pass all split observations to avoid false negatives.
-    Popularity is the item frequency in training positives only. Round the
-    popularity draw count randomly to preserve the requested fraction in
-    expectation. A ratio of 0 is uniform; 1 is popularity only. Fall back to uniform
-    when all unobserved items have zero training popularity.
-    The source loader and its tensors are never modified.
-    With pairwise=True, return (user, positive_item, negative_item) triples,
-    pairing every observed record with exactly negative_ratio sampled items.
+    Exclude purchases from all splits; use training counts for popularity.
+    Fall back to uniform when eligible popularity is zero. Grouped mode
+    returns one negative vector per positive; pairwise mode returns triples.
     """
     _validate_popularity_ratio(popularity_ratio)
+    if pairwise and grouped:
+        raise ValueError("pairwise and grouped sampling are mutually exclusive.")
     if isinstance(negative_ratio, bool) or not isinstance(negative_ratio, int) or negative_ratio < 1:
         raise ValueError("negative_ratio must be a positive integer.")
     if isinstance(num_items, bool) or not isinstance(num_items, int) or num_items < 1:
@@ -115,22 +110,29 @@ def sample_negative_interactions(train_loader, num_items, observed_items=None,
             weights[blocked] = 0
             if not weights.any():
                 popularity_count = 0
-        # Preserve uniform complement sampling without rejection loops, even
-        # for dense histories. Both components exclude all known purchases.
+        # Sample unobserved items without rejection loops.
         ranks = torch.randint(available, (total - popularity_count,), generator=generator)
         offsets = blocked - torch.arange(len(blocked))
         sampled = ranks + torch.searchsorted(offsets, ranks, right=True)
         if popularity_count:
             popular = torch.multinomial(weights, popularity_count, replacement=True, generator=generator)
             sampled = torch.cat((sampled, popular))
-            # Mix the components before pairing negatives with positive records.
+            # Shuffle before pairing with positives.
             sampled = sampled[torch.randperm(total, generator=generator)]
         negative_users.append(torch.full_like(sampled, user))
         negative_items.append(sampled)
         if pairwise:
             paired_positives.append(torch.tensor(positives_by_user[user], dtype=torch.long)
                                     .repeat_interleave(negative_ratio))
-    if pairwise:
+        elif grouped:
+            paired_positives.append(torch.tensor(positives_by_user[user], dtype=torch.long))
+    if grouped:
+        dataset = TensorDataset(
+            torch.cat(negative_users).reshape(-1, negative_ratio)[:, 0],
+            torch.cat(paired_positives),
+            torch.cat(negative_items).reshape(-1, negative_ratio),
+        )
+    elif pairwise:
         dataset = TensorDataset(torch.cat(negative_users), torch.cat(paired_positives), torch.cat(negative_items))
     else:
         dataset = TensorDataset(
@@ -145,15 +147,26 @@ def bpr_loss(positive_scores, negative_scores):
     return nn.functional.softplus(negative_scores - positive_scores).mean()
 
 
+def softmax_cross_entropy_loss(positive_scores, negative_scores):
+    """Classify the positive against its sampled negatives using raw logits."""
+    if (positive_scores.ndim != 1 or negative_scores.ndim != 2
+            or positive_scores.shape[0] != negative_scores.shape[0]
+            or not positive_scores.numel() or negative_scores.shape[1] < 1):
+        raise ValueError("Expected positive scores [batch] and negative scores [batch, negatives].")
+    logits = torch.cat((positive_scores.unsqueeze(1), negative_scores), dim=1)
+    targets = torch.zeros(logits.shape[0], dtype=torch.long, device=logits.device)
+    return nn.functional.cross_entropy(logits, targets)
+
+
 def evaluate_metrics(model, data_loader, report_groups=False, train_loader=None, ranking_k=10):
-    """Compatibility entry point for the shared CF evaluator."""
+    """Forward to the shared evaluator."""
     return cf_metrics.evaluate_metrics(
         model, data_loader, report_groups=report_groups, train_loader=train_loader,
         ranking_k=ranking_k, recommendation_metrics=_recommendation_metrics)
 
 
 def evaluate_without_embeddings(model, data_loader, report_groups=False, train_loader=None, ranking_k=10):
-    """Compatibility entry point for the MF comparison."""
+    """Forward to the MF comparison."""
     return cf_metrics.evaluate_without_embeddings(
         model, data_loader, report_groups=report_groups, train_loader=train_loader,
         ranking_k=ranking_k, evaluator=evaluate_metrics)
@@ -161,16 +174,11 @@ def evaluate_without_embeddings(model, data_loader, report_groups=False, train_l
 
 @dataclass(frozen=True)
 class ModelBackend:
-    """Model-specific hooks used by the shared BPR training loop.
+    """Model hooks and settings for the shared training loop.
 
-    Factories accept (num_users, num_items, k_factor, global_mean) and return
-    an nn.Module with seen_users/seen_items buffers and a checkpoint_name.
-    Evaluators return BCE and recommendations with metrics, users, and a
-    popularity baseline. Diagnostics return a JSON-serializable dictionary.
-    Register additional models in MODEL_BACKENDS, then pass their key as
-    model_type to train_model or grid_search. MF remains the default.
-    Each backend supplies its own training and grid-search configuration; explicit
-    function arguments override them.
+    Factories take (num_users, num_items, k_factor, global_mean) and return
+    modules with seen masks and checkpoint names. Evaluators return BCE
+    and ranking reports; diagnostics return JSON-serializable dictionaries.
     """
 
     create_model: Callable
@@ -257,10 +265,9 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
-    # The offset cancels in same-user BPR score differences. Each backend
-    # decides how to initialise its model from these shared training settings.
+    # Shared user offsets cancel in the candidate softmax.
     model = backend.create_model(num_users, num_items, k_factor, -math.log(negative_ratio))
-    # Held-out pairs are used only to exclude known purchases from negatives.
+    # Held-out purchases only exclude negatives.
     observed = observed_items_by_user(train_loader, validation_loader, test_loader)
     generator = torch.Generator().manual_seed(seed)
     positive_count = 0
@@ -277,11 +284,12 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
         lr=lr,
         weight_decay=weight_decay
     )
-    best_ndcg = float("-inf")
+    best_recall = float("-inf")
     best_state = None
     model.training_metadata = {
-        "model": model_type, "optimizer": "Adam", "loss": "BPR",
-        "loss_formula": "mean(softplus(negative_score - positive_score))",
+        "model": model_type, "optimizer": "Adam", "loss": "softmax_cross_entropy",
+        "loss_formula": "mean(logsumexp([positive_score, negative_scores...]) - positive_score)",
+        "loss_scope": "sampled_candidates", "candidates_per_positive": negative_ratio + 1,
         "evaluation_diagnostic": "observed_positive_BCE",
         "interaction_type": "implicit", "negative_ratio": negative_ratio,
         "negative_sampling": ("uniform_with_replacement" if popularity_ratio == 0 else
@@ -301,8 +309,8 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
         "num_users": num_users, "num_items": num_items,
         "device": str(device), "torch_version": str(torch.__version__),
         "ranking_k": ranking_k,
-        "selection_metric": f"validation_ndcg@{ranking_k}", "selection_mode": "max",
-        "best_epoch": None, "best_validation_ndcg": None, "history": [],
+        "selection_metric": f"validation_recall@{ranking_k}", "selection_mode": "max",
+        "best_epoch": None, "best_validation_recall": None, "history": [],
     }
     model.training_metadata["initial_embeddings"] = backend.diagnostics(model)
 
@@ -314,7 +322,7 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
         examples_seen = 0
         model.train()
         epoch_loader = sample_negative_interactions(
-            train_loader, num_items, observed, negative_ratio, generator, pairwise=True,
+            train_loader, num_items, observed, negative_ratio, generator, grouped=True,
             popularity_ratio=popularity_ratio)
         with tqdm(epoch_loader, desc=f"{backend.display_name} epoch {epoch + 1}/{epochs}", unit="batch") as progress:
             for user_idx, positive_idx, negative_idx in progress:
@@ -325,8 +333,10 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
                 optimizer.zero_grad()
 
                 positive_scores = model(user_idx, positive_idx)
-                negative_scores = model(user_idx, negative_idx)
-                loss = bpr_loss(positive_scores, negative_scores)
+                negative_scores = model(
+                    user_idx.repeat_interleave(negative_ratio), negative_idx.reshape(-1),
+                ).reshape(-1, negative_ratio)
+                loss = softmax_cross_entropy_loss(positive_scores, negative_scores)
 
                 loss.backward()
                 optimizer.step()
@@ -334,10 +344,11 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
                 batch_size = user_idx.numel()
                 total_loss += loss.item() * batch_size
                 examples_seen += batch_size
-                progress.set_postfix(bpr=f"{total_loss / examples_seen:.4f}")
+                progress.set_postfix(ce=f"{total_loss / examples_seen:.4f}")
                 
-        epoch_metrics = {"epoch": epoch + 1, "train_bpr_loss": total_loss / examples_seen,
-                         "training_pairs": examples_seen,
+        epoch_metrics = {"epoch": epoch + 1, "train_cross_entropy_loss": total_loss / examples_seen,
+                         "training_examples": examples_seen,
+                         "training_candidates": examples_seen * (negative_ratio + 1),
                          "positive_examples": positive_count, "negative_examples": positive_count * negative_ratio}
 
         probe = backend.diagnostics(model)
@@ -349,16 +360,17 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
             ranking = validation["recommendations"]
             if not ranking["users"]:
                 raise ValueError("Validation has no unseen observed purchases for checkpoint selection.")
-            validation_ndcg = ranking["metrics"][f"ndcg@{ranking_k}"]
-            if not math.isfinite(validation_ndcg):
-                raise ValueError("Validation NDCG is not finite.")
-            epoch_metrics.update(validation_bce=validation["bce"], validation_ndcg=validation_ndcg,
+            validation_recall = ranking["metrics"][f"recall@{ranking_k}"]
+            if not math.isfinite(validation_recall):
+                raise ValueError("Validation recall is not finite.")
+            epoch_metrics.update(validation_bce=validation["bce"], validation_recall=validation_recall,
+                                 validation_ndcg=ranking["metrics"][f"ndcg@{ranking_k}"],
                                  validation_recommendations=ranking)
             if backend.compare is not None:
                 comparison = backend.compare(
                     model, validation_loader, train_loader=train_loader, ranking_k=ranking_k)
                 epoch_metrics[f"validation_{backend.comparison_name}"] = comparison
-            tqdm.write(f"{model_type} epoch {epoch + 1}/{epochs}: validation NDCG@{ranking_k}={validation_ndcg:.4f}; "
+            tqdm.write(f"{model_type} epoch {epoch + 1}/{epochs}: validation Recall@{ranking_k}={validation_recall:.4f}; "
                        f"CF metrics={ranking['metrics']} ({ranking['users']} users)")
             if backend.compare is not None:
                 label = backend.comparison_name.replace("_", " ")
@@ -368,16 +380,16 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
             tqdm.write(f"  Validation popularity baseline: {popularity['metrics']} "
                        f"({popularity['users']} users)")
         model.training_metadata["history"].append(epoch_metrics)
-        if validation_loader is not None and validation_ndcg > best_ndcg:
-            best_ndcg = validation_ndcg
+        if validation_loader is not None and validation_recall > best_recall:
+            best_recall = validation_recall
             best_state = deepcopy(model.state_dict())
-            model.training_metadata.update(best_epoch=epoch + 1, best_validation_ndcg=best_ndcg)
+            model.training_metadata.update(best_epoch=epoch + 1, best_validation_recall=best_recall)
             if output is not None:
                 save_model(model, Path(output), data_metadata)
 
     if best_state is not None:
         model.load_state_dict(best_state)
-        tqdm.write(f"Restored best {model_type}: validation NDCG@{ranking_k}={best_ndcg:.4f}")
+        tqdm.write(f"Restored best {model_type}: validation Recall@{ranking_k}={best_recall:.4f}")
     model.eval()
     if output is not None:
         save_model(model, Path(output), data_metadata)
@@ -404,10 +416,9 @@ def grid_search(train_loader, num_users, num_items, k_factors=None, epochs=None,
                 weight_decays=None, ranking_k=None,
                 negative_ratio=None, data_metadata=None, test_loader=None, popularity_ratio=_DEFAULT,
                 model_type="matrix_factorisation"):
-    """Save results; return the best (k, epochs, lr, weight_decay).
+    """Save results by validation recall; return (k, epochs, lr, weight_decay).
 
-    results.json is a table of records ordered by descending validation NDCG.
-    Test observations are used only as negative exclusions, never for metrics.
+    Test purchases only exclude negatives.
     """
     model_type = MODEL_ALIASES.get(model_type, model_type)
     if model_type not in MODEL_BACKENDS:
@@ -439,7 +450,7 @@ def grid_search(train_loader, num_users, num_items, k_factors=None, epochs=None,
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     results = []
-    best_ndcg = float("-inf")
+    best_recall = float("-inf")
     best_params = None
 
     for k_factor in k_factors:
@@ -451,7 +462,10 @@ def grid_search(train_loader, num_users, num_items, k_factors=None, epochs=None,
                                         popularity_ratio=popularity_ratio, model_type=model_type)
             metrics = backend.evaluate(trained_model, validation_loader, train_loader=train_loader,
                                        ranking_k=ranking_k)
-            validation_ndcg = metrics.pop("recommendations")["metrics"][f"ndcg@{ranking_k}"]
+            ranking = metrics.pop("recommendations")["metrics"]
+            validation_recall = ranking[f"recall@{ranking_k}"]
+            if not math.isfinite(validation_recall):
+                raise ValueError("Validation recall is not finite.")
             results.append({
                 "k_factor": k_factor, 
                 "epochs": epochs, 
@@ -460,23 +474,24 @@ def grid_search(train_loader, num_users, num_items, k_factors=None, epochs=None,
                 "seed": seed,
                 "popularity_ratio": popularity_ratio,
                 "best_epoch": trained_model.training_metadata["best_epoch"],
-                "validation_ndcg": validation_ndcg,
+                "validation_recall": validation_recall,
+                "validation_ndcg": ranking[f"ndcg@{ranking_k}"],
                 **{f"validation_{name}": value if math.isfinite(value) else None
                    for name, value in metrics.items()},
             })
-            results.sort(key=lambda row: row["validation_ndcg"], reverse=True)
-            # Replace atomically so an interrupted write preserves the prior table.
+            results.sort(key=lambda row: row["validation_recall"], reverse=True)
+            # Replace atomically to preserve earlier results.
             temporary = output / "results.json.tmp"
             temporary.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n",
                                  encoding="utf-8")
             temporary.replace(output / "results.json")
-            if validation_ndcg > best_ndcg:
-                best_ndcg = validation_ndcg
+            if validation_recall > best_recall:
+                best_recall = validation_recall
                 best_params = (k_factor, epochs, lr_val, decay)
                 save_model(trained_model, output, data_metadata)
             del trained_model
 
-    tqdm.write(f"Best parameters: {best_params}; validation NDCG={best_ndcg:.4f}")
+    tqdm.write(f"Best parameters: {best_params}; validation Recall@{ranking_k}={best_recall:.4f}")
     tqdm.write(f"Results saved to {output / 'results.json'}")
     return best_params
 
@@ -527,7 +542,7 @@ def main() -> None:
     if args.prepare_split_only:
         return
 
-    # Only the training partition contributes to gradient updates.
+    # Train on the training split only.
     if args.grid_search:
         grid_search(train_loader, num_users, num_items, epochs=config["epochs"],
                     validation_loader=validation_loader, output=args.output,

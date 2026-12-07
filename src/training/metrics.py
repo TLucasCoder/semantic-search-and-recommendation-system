@@ -129,7 +129,7 @@ def evaluate_metrics(model, data_loader, report_groups=False, train_loader=None,
     """Evaluate binary labels and optionally full-catalogue purchase rankings.
 
     Saved validation/test splits contain positives only, so their BCE describes
-    observed purchases only. Checkpoint selection uses ranking NDCG instead.
+    observed purchases only. Checkpoint selection uses ranking recall instead.
     """
     if isinstance(ranking_k, bool) or not isinstance(ranking_k, int) or ranking_k < 1:
         raise ValueError("ranking_k must be a positive integer.")

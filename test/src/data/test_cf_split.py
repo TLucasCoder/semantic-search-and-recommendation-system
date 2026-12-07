@@ -34,7 +34,7 @@ class SavedCFSplitTests(unittest.TestCase):
         }) + "\n" for t, (u, i, r) in enumerate(pairs)), encoding="utf-8")
         self.split = self.root / "run" / "split.pt"
         self.checkpoint = self.split.parent / "matrix_factorization_model.pth"
-        self.enterContext(patch.dict("src.training.train_cf.TRAINING_CONFIG", {"epochs": 1}))
+        self.enterContext(patch.dict("src.training.train_cf.TRAINING_CONFIG", {"epochs": 1, "ranking_k": 15}))
         self.enterContext(patch("src.training.train_cf.BATCH_SIZE", 4))
         self.enterContext(patch("src.data.loader.MIN_USER_INTERACTIONS", 0))
 
@@ -66,7 +66,7 @@ class SavedCFSplitTests(unittest.TestCase):
             self.train()
         automatic = json.loads((self.split.parent / "test_results.json").read_text(encoding="utf-8"))
         self.assertEqual(automatic["bce_scope"], "observed_test_purchases")
-        self.assertEqual(automatic["training_loss"], "BPR")
+        self.assertEqual(automatic["training_loss"], "softmax_cross_entropy")
         recommender = CFRecommender(self.checkpoint)
         train, _, test, _, _ = load_cf_split(self.split)
         users, items, labels = test.dataset.tensors
@@ -112,7 +112,7 @@ class SavedCFSplitTests(unittest.TestCase):
             results = json.loads((self.split.parent / "results.json").read_text(encoding="utf-8"))
             self.assertEqual(len(results), 2)
             training = json.loads(self.checkpoint.with_suffix(".json").read_text(encoding="utf-8"))
-            self.assertEqual(training["best_validation_ndcg"], results[0]["validation_ndcg"])
+            self.assertEqual(training["best_validation_recall"], results[0]["validation_recall"])
             return evaluate_test(*args, **kwargs)
 
         args = [*self.train_args(), "--grid_search"]

@@ -6,12 +6,12 @@ import torch.nn as nn
 
 # Last MF run configuration, used by both programmatic training and the CLI.
 TRAINING_CONFIG = {
-    "epochs": 10,
+    "epochs": 8,
     "k_factor": 32,
     "lr": 0.001,
     "weight_decay": 1e-6,
     "seed": 42,
-    "ranking_k": 15,
+    "ranking_k": 200,
     "negative_ratio": 4,
     "popularity_ratio": 0.2,  # 0 = uniform, 1 = popularity, values between mix both.
 }
@@ -22,7 +22,7 @@ GRID_SEARCH_CONFIG = {
 }
 BIAS_ONLY_TRAINING_CONFIG = dict(TRAINING_CONFIG)
 BIAS_ONLY_GRID_SEARCH_CONFIG = dict(GRID_SEARCH_CONFIG)
-BATCH_SIZE = 1024
+BATCH_SIZE = 256
 
 
 class BiasOnlyTrainer(nn.Module):

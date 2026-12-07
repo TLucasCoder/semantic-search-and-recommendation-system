@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from itertools import product
 import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -14,7 +15,7 @@ from src.evaluation.evalaute_cf import evaluate
 from src.model.cf_inference import CFRecommender
 from src.training.train_cf import (
     BiasOnlyTrainer, MatrixFactorisationTrainer, _recommendation_metrics, evaluate_metrics,
-    bpr_loss, embedding_probe, evaluate_test, evaluate_without_embeddings, grid_search, save_model,
+    bpr_loss, softmax_cross_entropy_loss, embedding_probe, evaluate_test, evaluate_without_embeddings, grid_search, save_model,
     train_model, sample_negative_interactions, observed_items_by_user,
 )
 
@@ -85,8 +86,9 @@ class CFTrainingTests(unittest.TestCase):
         for mf_epoch, bias_epoch in zip(samples[:2], samples[2:]):
             self.assertTrue(all(torch.equal(a, b) for a, b in zip(mf_epoch, bias_epoch)))
         self.assertEqual(mf_path.read_bytes(), mf_bytes)
-        # A same-user BPR comparison cancels the user bias.
-        self.assertTrue(torch.allclose(baseline.user_bias.weight, torch.zeros_like(baseline.user_bias.weight)))
+        # User offsets cancel in the candidate softmax.
+        self.assertTrue(torch.allclose(baseline.user_bias.weight.grad,
+                                      torch.zeros_like(baseline.user_bias.weight), atol=1e-6))
         self.assertTrue(torch.any(baseline.item_bias.weight != 0))
         bias_path = self.root / "bias_only_model.pth"
         restored = CFRecommender(bias_path, self.users, self.items)
@@ -105,7 +107,7 @@ class CFTrainingTests(unittest.TestCase):
             self.assertNotIn("user_norm", epoch)
             self.assertNotIn("item_norm", epoch)
         selected = next(row for row in metadata["history"] if row["epoch"] == metadata["best_epoch"])
-        self.assertEqual(selected["validation_ndcg"], metadata["best_validation_ndcg"])
+        self.assertEqual(selected["validation_recall"], metadata["best_validation_recall"])
         report = evaluate_test(mf_path, self.train, self.validation, self.root / "comparison.json", ranking_k=3)
         mf = CFRecommender(mf_path, self.users, self.items).model
         expected = evaluate_without_embeddings(mf, self.validation, report_groups=True,
@@ -154,7 +156,7 @@ class CFTrainingTests(unittest.TestCase):
             evaluate_without_embeddings(model, heldout)
         self.assertTrue(model.use_embeddings)
 
-    def test_each_validation_evaluates_ranking_and_highest_ndcg_selects_saved_weights(self):
+    def test_highest_recall_selects_saved_weights_even_when_ndcg_disagrees(self):
         states, writes = [], []
 
         def validation_metrics(model, loader, **kwargs):
@@ -165,7 +167,8 @@ class CFTrainingTests(unittest.TestCase):
             if not model.use_embeddings:
                 return result
             states.append({key: value.clone() for key, value in model.state_dict().items()})
-            result["recommendations"]["metrics"]["ndcg@2"] = (0.1, 0.7, 0.3)[len(states) - 1]
+            result["recommendations"]["metrics"]["recall@2"] = (0.1, 0.7, 0.3)[len(states) - 1]
+            result["recommendations"]["metrics"]["ndcg@2"] = (0.9, 0.2, 0.5)[len(states) - 1]
             return result
 
         def record_save(model, output, metadata):
@@ -190,13 +193,14 @@ class CFTrainingTests(unittest.TestCase):
         self.assertTrue(any(not torch.equal(states[1][key], states[2][key]) for key in states[1]))
         self.assertEqual(saved["training"], {key: value for key, value in metadata.items() if key != "data"})
         self.assertEqual(metadata["best_epoch"], 2)
-        self.assertEqual(metadata["best_validation_ndcg"], 0.7)
-        self.assertEqual(metadata["selection_metric"], "validation_ndcg@2")
+        self.assertEqual(metadata["best_validation_recall"], 0.7)
+        self.assertEqual(metadata["selection_metric"], "validation_recall@2")
         for key, value in {"epochs": 3, "lr": 0.02, "weight_decay": 0.001, "k_factor": 2,
                            "seed": 7, "batch_size": 2, "ranking_k": 2, "negative_ratio": 4}.items():
             self.assertEqual(metadata[key], value)
         self.assertEqual(len(metadata["history"]), 3)
-        self.assertEqual(metadata["history"][2]["validation_recommendations"]["metrics"]["ndcg@2"], 0.3)
+        self.assertEqual(metadata["history"][2]["validation_recall"], 0.3)
+        self.assertEqual(metadata["history"][2]["validation_recommendations"]["metrics"]["ndcg@2"], 0.5)
         for row in metadata["history"]:
             self.assertIn("bce", row["validation_without_embeddings"])
             self.assertIn("ndcg@2", row["validation_without_embeddings"]["recommendations"]["metrics"])
@@ -290,13 +294,54 @@ class CFTrainingTests(unittest.TestCase):
         self.assertEqual(metadata["popularity_ratio"], 0.25)
         self.assertTrue(all(row["popularity_ratio"] == 0.25 for row in results))
         self.assertEqual((metadata["k_factor"], metadata["epochs"], metadata["lr"], metadata["weight_decay"]), best)
-        self.assertEqual(metadata["best_validation_ndcg"], results[0]["validation_ndcg"])
+        self.assertEqual(metadata["best_validation_recall"], results[0]["validation_recall"])
         self.assertEqual(metadata["best_epoch"], results[0]["best_epoch"])
         recommender = CFRecommender(self.root / "matrix_factorization_model.pth", self.users, self.items)
         self.assertAlmostEqual(evaluate_metrics(recommender.model, self.validation, train_loader=self.train,
-                                                ranking_k=3)["recommendations"]["metrics"]["ndcg@3"],
-                               metadata["best_validation_ndcg"])
+                                                ranking_k=3)["recommendations"]["metrics"]["recall@3"],
+                               metadata["best_validation_recall"])
 
+
+    def test_grid_search_prefers_recall_when_ndcg_disagrees(self):
+        def trained_model(loader, num_users, num_items, **kwargs):
+            model = MatrixFactorisationTrainer(num_users, num_items, kwargs["k_factor"])
+            model.training_metadata = {"best_epoch": 1, "k_factor": kwargs["k_factor"],
+                                       "best_validation_recall": 0.2 if model.k == 1 else 0.8}
+            return model
+
+        def validation_metrics(model, loader, **kwargs):
+            return {"bce": 1.0, "recommendations": {"metrics": {
+                "recall@2": 0.2 if model.k == 1 else 0.8,
+                "ndcg@2": 0.9 if model.k == 1 else 0.1,
+            }}}
+
+        with patch("src.training.train_cf.train_model", side_effect=trained_model), \
+                patch("src.training.train_cf.evaluate_metrics", side_effect=validation_metrics):
+            best = grid_search(self.train, 3, 4, k_factors=(1, 2), epochs=1, lr=(0.01,),
+                               weight_decays=(0.0,), validation_loader=self.validation,
+                               ranking_k=2, output=self.root)
+        self.assertEqual(best, (2, 1, 0.01, 0.0))
+        results = json.loads((self.root / "results.json").read_text())
+        self.assertEqual([row["k_factor"] for row in results], [2, 1])
+        self.assertEqual(results[0]["validation_recall"], 0.8)
+        self.assertEqual(results[0]["validation_ndcg"], 0.1)
+        saved = torch.load(self.root / "matrix_factorization_model.pth", weights_only=True)
+        self.assertEqual(saved["training"]["best_validation_recall"], 0.8)
+        self.assertEqual(saved["state_dict"]["user_embedding.weight"].shape[1], 2)
+
+    def test_nonfinite_validation_recall_is_rejected_for_both_models(self):
+        for model_type in ("mf", "nn"):
+            for recall in (float("nan"), float("inf"), float("-inf")):
+                def validation_metrics(model, loader, **kwargs):
+                    result = evaluate_metrics(model, loader, **kwargs)
+                    result["recommendations"]["metrics"]["recall@2"] = recall
+                    return result
+
+                with self.subTest(model=model_type, recall=recall), \
+                        patch("src.training.train_cf.evaluate_metrics", side_effect=validation_metrics), \
+                        self.assertRaisesRegex(ValueError, "Validation recall is not finite"):
+                    train_model(self.train, 3, 4, model_type=model_type, epochs=1,
+                                validation_loader=self.validation, ranking_k=2)
 
     def test_hybrid_sampler_exact_ratio_exclusions_reproducibility_and_no_mutation(self):
         original = tuple(t.clone() for t in self.train.dataset.tensors)
@@ -411,19 +456,90 @@ class CFTrainingTests(unittest.TestCase):
             self.assertNotIn(negative, observed[user])
         self.assertTrue(torch.equal(negatives, binary.dataset.tensors[1][3:]))
 
-    def test_training_uses_bpr_without_binary_loss_when_validation_is_not_requested(self):
-        with patch("src.training.train_cf.bpr_loss", wraps=bpr_loss) as criterion, \
-                patch("torch.nn.functional.binary_cross_entropy_with_logits",
-                      side_effect=AssertionError("BCE must not be used for training")):
-            model = train_model(self.train, 3, 4, epochs=1, seed=7)
-        self.assertGreater(criterion.call_count, 0)
-        metadata = model.training_metadata
-        self.assertEqual(metadata["loss"], "BPR")
-        self.assertEqual(metadata["negative_sampling"], "hybrid_with_replacement")
-        self.assertEqual(metadata["negative_sampling_popularity_fraction"], 0.2)
-        self.assertEqual(metadata["negative_sampling_popularity_source"], "training_positive_counts")
-        self.assertNotIn("train_bce", metadata["history"][0])
-        self.assertGreater(metadata["history"][0]["train_bpr_loss"], 0)
+    def test_grouped_sampler_keeps_each_positive_and_its_negatives_together(self):
+        observed = observed_items_by_user(self.train, self.validation)
+        original = tuple(t.clone() for t in self.train.dataset.tensors)
+        for ratio in (1, 4, 7):
+            with self.subTest(ratio=ratio):
+                grouped = sample_negative_interactions(
+                    self.train, 10, observed, negative_ratio=ratio, grouped=True,
+                    generator=torch.Generator().manual_seed(17))
+                pairs = sample_negative_interactions(
+                    self.train, 10, observed, negative_ratio=ratio, pairwise=True,
+                    generator=torch.Generator().manual_seed(17))
+                users, positives, negatives = grouped.dataset.tensors
+                self.assertEqual(negatives.shape, (3, ratio))
+                self.assertEqual(list(zip(users.tolist(), positives.tolist())), [(0, 0), (1, 1), (1, 2)])
+                self.assertTrue(torch.equal(negatives.reshape(-1), pairs.dataset.tensors[2]))
+                for batch_users, batch_positives, batch_negatives in grouped:
+                    for user, positive, sampled in zip(batch_users.tolist(), batch_positives.tolist(), batch_negatives.tolist()):
+                        self.assertIn((user, positive), ((0, 0), (1, 1), (1, 2)))
+                        self.assertEqual(len(sampled), ratio)
+                        self.assertTrue(observed[user].isdisjoint(sampled))
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(original, self.train.dataset.tensors)))
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            sample_negative_interactions(self.train, 10, pairwise=True, grouped=True)
+
+    def test_softmax_loss_uses_all_negatives_and_moves_scores_in_the_right_direction(self):
+        positives = torch.zeros(2, requires_grad=True)
+        negatives = torch.zeros(2, 4, requires_grad=True)
+        loss = softmax_cross_entropy_loss(positives, negatives)
+        self.assertAlmostEqual(loss.item(), math.log(5), places=6)
+        loss.backward()
+        self.assertTrue(torch.all(positives.grad < 0))
+        self.assertTrue(torch.all(negatives.grad > 0))
+        good = softmax_cross_entropy_loss(torch.tensor([5.0]), torch.zeros(1, 4))
+        bad = softmax_cross_entropy_loss(torch.tensor([-5.0]), torch.zeros(1, 4))
+        self.assertLess(good.item(), loss.item())
+        self.assertGreater(bad.item(), loss.item())
+
+    def test_softmax_loss_is_stable_and_invariant_to_shared_score_offsets(self):
+        positives = torch.tensor([2.0, -1.0])
+        negatives = torch.tensor([[0.0, -2.0], [2.0, -3.0]])
+        expected = (math.log(1 + math.exp(-2) + math.exp(-4))
+                    + math.log(1 + math.exp(3) + math.exp(-2))) / 2
+        loss = softmax_cross_entropy_loss(positives, negatives)
+        self.assertAlmostEqual(loss.item(), expected, places=6)
+        self.assertAlmostEqual(loss.item(), softmax_cross_entropy_loss(positives + 100, negatives + 100).item(), places=6)
+        extreme_positives = torch.tensor([-1000.0, 1000.0], requires_grad=True)
+        extreme_negatives = torch.tensor([[1000.0, 0.0], [-1000.0, 0.0]], requires_grad=True)
+        extreme_loss = softmax_cross_entropy_loss(extreme_positives, extreme_negatives)
+        extreme_loss.backward()
+        self.assertTrue(torch.isfinite(extreme_loss))
+        self.assertTrue(torch.isfinite(extreme_positives.grad).all())
+        self.assertTrue(torch.isfinite(extreme_negatives.grad).all())
+
+    def test_softmax_loss_rejects_invalid_candidate_shapes(self):
+        for positives, negatives in ((torch.zeros(2, 1), torch.zeros(2, 4)),
+                                     (torch.zeros(2), torch.zeros(2)),
+                                     (torch.zeros(2), torch.zeros(3, 4)),
+                                     (torch.zeros(0), torch.zeros(0, 4)),
+                                     (torch.zeros(2), torch.zeros(2, 0))):
+            with self.subTest(positive_shape=positives.shape, negative_shape=negatives.shape), \
+                    self.assertRaisesRegex(ValueError, "Expected positive scores"):
+                softmax_cross_entropy_loss(positives, negatives)
+
+    def test_both_models_train_with_softmax_instead_of_bpr_or_binary_loss(self):
+        for model_type in ("mf", "nn"):
+            with self.subTest(model=model_type), \
+                    patch("src.training.train_cf.softmax_cross_entropy_loss", wraps=softmax_cross_entropy_loss) as criterion, \
+                    patch("src.training.train_cf.bpr_loss", side_effect=AssertionError("BPR must not train retrieval")), \
+                    patch("torch.nn.functional.binary_cross_entropy_with_logits",
+                          side_effect=AssertionError("BCE must not be used for training")):
+                model = train_model(self.train, 3, 4, epochs=1, seed=7, model_type=model_type)
+            self.assertGreater(criterion.call_count, 0)
+            for call in criterion.call_args_list:
+                positives, negatives = call.args
+                self.assertEqual(negatives.shape, (len(positives), 4))
+            metadata = model.training_metadata
+            self.assertEqual(metadata["loss"], "softmax_cross_entropy")
+            self.assertEqual(metadata["loss_scope"], "sampled_candidates")
+            self.assertEqual(metadata["candidates_per_positive"], 5)
+            self.assertEqual(metadata["selection_metric"], "validation_recall@100")
+            self.assertEqual(metadata["negative_sampling"], "hybrid_with_replacement")
+            self.assertEqual(metadata["negative_sampling_popularity_fraction"], 0.2)
+            self.assertNotIn("train_bpr_loss", metadata["history"][0])
+            self.assertGreater(metadata["history"][0]["train_cross_entropy_loss"], 0)
 
     def test_training_resamples_each_epoch_excludes_all_splits_and_preserves_seen_masks(self):
         test = make_loader([(0, 2, 1)])
@@ -440,18 +556,19 @@ class CFTrainingTests(unittest.TestCase):
         self.assertEqual(len(sampled), 3)
         self.assertFalse(torch.equal(sampled[0][2], sampled[1][2]))
         for users, positives, negatives in sampled:
-            self.assertEqual(len(negatives), 12)
-            self.assertEqual(len(positives), 12)
+            self.assertEqual(negatives.shape, (3, 4))
+            self.assertEqual(len(positives), 3)
             self.assertFalse(any(user == 0 and item in (0, 1, 2)
-                                 for user, item in zip(users, negatives)))
+                                 for user, items in zip(users.tolist(), negatives.tolist()) for item in items))
         self.assertEqual(model.seen_users.tolist(), [True, True, False])
         self.assertEqual(model.seen_items.tolist(), [True, True, True, False, False, False, False, False])
-        self.assertEqual(model.training_metadata["loss"], "BPR")
+        self.assertEqual(model.training_metadata["loss"], "softmax_cross_entropy")
         self.assertTrue(model.training_metadata["resample_every_epoch"])
         for epoch in model.training_metadata["history"]:
             self.assertEqual((epoch["positive_examples"], epoch["negative_examples"]), (3, 12))
-            self.assertEqual(epoch["training_pairs"], 12)
-            self.assertIn("train_bpr_loss", epoch)
+            self.assertEqual(epoch["training_examples"], 3)
+            self.assertEqual(epoch["training_candidates"], 15)
+            self.assertIn("train_cross_entropy_loss", epoch)
 
 
 if __name__ == "__main__":
