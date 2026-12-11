@@ -535,7 +535,7 @@ class CFTrainingTests(unittest.TestCase):
             self.assertEqual(metadata["loss"], "softmax_cross_entropy")
             self.assertEqual(metadata["loss_scope"], "sampled_candidates")
             self.assertEqual(metadata["candidates_per_positive"], 5)
-            self.assertEqual(metadata["selection_metric"], "validation_recall@100")
+            self.assertEqual(metadata["selection_metric"], "validation_recall@200")
             self.assertEqual(metadata["negative_sampling"], "hybrid_with_replacement")
             self.assertEqual(metadata["negative_sampling_popularity_fraction"], 0.2)
             self.assertNotIn("train_bpr_loss", metadata["history"][0])

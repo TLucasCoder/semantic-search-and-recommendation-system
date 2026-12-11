@@ -22,6 +22,7 @@ Generated outputs live under one root:
 ```text
 artifacts/
   release/v1/     # Frozen models, data snapshots, source, and evaluation results
+  release/v2/     # Frozen implicit MF and ID-only NN checkpoints and verified results
   workspace/      # Active training runs, experiments, and evaluation pools
 ```
 
@@ -29,6 +30,11 @@ Training, inference, and evaluation defaults use `artifacts/workspace/`.
 Release files preserve their original provenance and checksums. To evaluate v1,
 pass `--checkpoint artifacts/release/v1/cf/matrix_factorization_model.pth`;
 the loader resolves bundled mappings and split files after relocation.
+
+V2 packages the existing workspace MF and NN runs without retraining. Its
+`README.md` documents bundled mappings, splits, actual training settings, and
+verification commands. `python -m scripts.package_v2` creates the bundle and
+refuses to overwrite an existing release.
 
 Run commands from the project root with PyTorch, NumPy, SciPy, scikit-learn, joblib, and tqdm installed. The API additionally requires `api/requirements.txt`.
 
@@ -50,6 +56,22 @@ python -m src.training.train_cf --output artifacts/workspace/matrix_factorizatio
 python -m src.training.train_cf --model nn
 python -m src.evaluation.evalaute_cf
 ```
+
+Train v3 and a matched ID-only NN baseline using the prepared feature bundle:
+
+```powershell
+python -m src.training.train_retrieval --feature-dir artifacts/workspace/v3/feature_data_v1 --output artifacts/workspace/v3/experiments/retrieval_v1
+```
+
+Choose a new output directory for each experiment. Both models train on
+`retrieval_train`; the later `reranker_train` window is reserved. Validation and
+test use frozen history from both training windows. Checkpoint selection uses
+Recall@200 on their common trained-item catalogue; v3 also reports full-catalogue
+rankings. Settings live separately in `feature_two_tower_nn.py` and
+`two_tower_nn.py`. Candidate/history alignment lives in `retrieval_batches.py`,
+ranking evaluation in `metrics.py`, and the training loop in `train_retrieval.py`.
+Each experiment saves source, feature fingerprints, configs, epoch history,
+selected checkpoints, and a `comparison.json` report.
 
 Edit `TRAINING_CONFIG`, `GRID_SEARCH_CONFIG`, and `BATCH_SIZE` in `src/training/matrix_factorisation.py` or `src/training/two_tower_nn.py` for the chosen model. Edit `MIN_USER_INTERACTIONS` in `src/data/loader.py` for the history threshold. Set `negative_ratio` (currently `4`), `popularity_ratio` (currently `0.2`, range `0.0` to `1.0`), and `seed` in the model config to control sampling. These settings are recorded in model metadata and also apply to grid search. Add `--prepare_split_only` to prepare CF data without training.
 

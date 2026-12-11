@@ -32,14 +32,11 @@ class TwoTowerModel(BiasOnlyTrainer):
         self,
         num_users,
         num_items,
-        num_categories=0,
-        item_text_features=None,
-        item_categories=0,
         k_factor=32,
         hidden_dim=64,
         init_std=0.06,
         global_mean=0.0,
-        
+
     ):
         super().__init__(num_users, num_items, global_mean)
         self.k = k_factor
@@ -49,17 +46,6 @@ class TwoTowerModel(BiasOnlyTrainer):
         )
         self.item_embedding = nn.Embedding(
             num_items, k_factor
-        )
-
-        self.category_embedding = nn.Embedding(
-                    num_categories, 8)
-        
-        self.register_buffer("item_text_features", 
-                                torch.as_tensor(item_text_features, dtype=torch.float32))
-
-        self.register_buffer(
-            "item_categories",
-            torch.as_tensor(item_categories, dtype=torch.long)
         )
 
         self.user_tower = nn.Sequential(
@@ -99,13 +85,7 @@ class TwoTowerModel(BiasOnlyTrainer):
         return self.user_tower(id_emb)
 
     def encode_item(self, item_indices):
-        id_emb = self.item_embedding(item_indices)
-        text = self.item_text_features[item_indices]
-        category = self.category_embedding(
-            self.item_categories[item_indices]
-        )
-        combined = torch.cat([id_emb, text, category], dim=-1)
-        return self.item_tower(combined)
+        return self.item_tower(self.item_embedding(item_indices))
 
     def forward(self, user_indices, item_indices):
         user_repr = self.encode_user(user_indices)
@@ -132,6 +112,9 @@ class TwoTowerModel(BiasOnlyTrainer):
 
 def model_from_state(state):
     """Restore the architecture from the saved embedding and tower shapes."""
+    if "item_text_features" in state:
+        from src.training.feature_two_tower_nn import model_from_state as load_feature_model
+        return load_feature_model(state)
     model = TwoTowerModel(
         state["user_embedding.weight"].shape[0],
         state["item_embedding.weight"].shape[0],

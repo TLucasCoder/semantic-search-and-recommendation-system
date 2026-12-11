@@ -4,6 +4,8 @@ import hashlib
 import json
 import torch 
 from torch.utils.data import DataLoader, TensorDataset
+from dataclasses import dataclass
+import numpy as np
 from tqdm.auto import tqdm
 '''
     Inputs:
@@ -27,6 +29,97 @@ MIN_USER_INTERACTIONS = 8  # Count prepared interactions in the training partiti
 def file_sha256(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+@dataclass(frozen=True)
+class FeatureData:
+    manifest: dict
+    parent_asins: tuple[str, ...]
+    item_text_features: torch.Tensor
+    item_categories: torch.Tensor
+    item_category_mask: torch.Tensor
+    trained_user_mask: torch.Tensor
+    trained_item_mask: torch.Tensor
+    loaders: dict[str, DataLoader]
+
+
+class FeatureDataset(torch.utils.data.Dataset):
+    """Keep each target and its causal history in the same example."""
+
+    def __init__(self, tensors):
+        self.tensors = tensors
+
+    def __len__(self):
+        return len(self.tensors["user_indices"])
+
+    def __getitem__(self, index):
+        example = {}
+        for name, tensor in self.tensors.items():
+            example[name] = tensor[index]
+        return example
+
+
+def load_feature_data(feature_dir: str | Path, batch_size=256, seed=42) -> FeatureData:
+    """Load frozen v3 assets and aligned query batches without refitting."""
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer.")
+    feature_dir = Path(feature_dir)
+    manifest = json.loads((feature_dir / "manifest.json").read_text(encoding="utf-8"))
+    if (manifest.get("schema_version") != 1 or manifest.get("interaction_type") != "implicit"
+            or manifest.get("positive_label") != 1):
+        raise ValueError("Expected a version-1 implicit feature bundle.")
+    num_items, text_dim = manifest["num_items"], manifest["text_dim"]
+    for size in (num_items, text_dim, manifest["num_users"]):
+        if type(size) is not int or size < 1:
+            raise ValueError("Feature dimensions must be positive integers.")
+    parent_asins = tuple(json.loads((feature_dir / "item_ids.json").read_text(encoding="utf-8")))
+    if len(parent_asins) != num_items or len(set(parent_asins)) != num_items:
+        raise ValueError("Item IDs do not match the feature dimensions.")
+    with np.load(feature_dir / "items.npz", allow_pickle=False) as data:
+        text = data["text_features"]
+        categories = data["category_ids"]
+        mask = data["category_mask"]
+    if text.shape != (num_items, text_dim) or text.dtype != np.float32 or not np.isfinite(text).all():
+        raise ValueError("Invalid item text features.")
+    if (categories.ndim != 2 or categories.shape[0] != num_items or categories.shape[1] < 1
+            or categories.shape != tuple(manifest["category_shape"]) or categories.dtype != np.int64
+            or mask.shape != categories.shape or mask.dtype != np.bool_
+            or not np.array_equal(categories != 0, mask) or not mask.any(axis=1).all()
+            or categories.min() < 0 or categories.max() >= manifest["category_vocabulary_size"]):
+        raise ValueError("Invalid category IDs or padding masks.")
+
+    loaders = {}
+    integer_fields = ("user_indices", "item_indices", "timestamps", "history_counts")
+    for partition in ("retrieval_train", "reranker_train", "validation", "test"):
+        tensors = {}
+        count = manifest["partitions"][partition]["examples"]
+        if type(count) is not int or count < 1:
+            raise ValueError(f"Expected positive example count in {partition}.")
+        with np.load(feature_dir / f"{partition}.npz", allow_pickle=False) as data:
+            for name in integer_fields:
+                values = data[name]
+                if values.shape != (count,) or values.dtype != np.int64 or (values < 0).any():
+                    raise ValueError(f"Invalid {name} in {partition}.")
+                tensors[name] = torch.from_numpy(values)
+            history = data["history_text_features"]
+        if (history.shape != (count, text_dim) or history.dtype != np.float32
+                or not np.isfinite(history).all()):
+            raise ValueError(f"Invalid history features in {partition}.")
+        if (tensors["user_indices"] >= manifest["num_users"]).any() or (tensors["item_indices"] >= num_items).any():
+            raise ValueError(f"Indices are outside the mappings in {partition}.")
+        if np.any(history[tensors["history_counts"].numpy() == 0] != 0):
+            raise ValueError(f"Empty histories must have zero features in {partition}.")
+        tensors["history_text_features"] = torch.from_numpy(history)
+        generator = torch.Generator().manual_seed(seed)
+        loaders[partition] = DataLoader(FeatureDataset(tensors), batch_size=batch_size,
+                                       shuffle=partition == "retrieval_train", generator=generator)
+    training = loaders["retrieval_train"].dataset.tensors
+    trained_users = torch.zeros(manifest["num_users"], dtype=torch.bool)
+    trained_items = torch.zeros(num_items, dtype=torch.bool)
+    trained_users[training["user_indices"]] = True
+    trained_items[training["item_indices"]] = True
+    return FeatureData(manifest, parent_asins, torch.from_numpy(text), torch.from_numpy(categories),
+                       torch.from_numpy(mask), trained_users, trained_items, loaders)
 
 
 def save_cf_split(data, path, input_users=Default_users, input_items=Default_items,
