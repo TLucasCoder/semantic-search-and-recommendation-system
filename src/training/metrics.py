@@ -54,11 +54,10 @@ def _recommendation_metrics(model, train_loader, positives, k):
     """Validate recommendations against held-out purchases, excluding training history."""
     history = defaultdict(set)
     saved_counts = getattr(train_loader.dataset, "cf_metadata", {}).get("popularity_counts")
-    popularity, training_counts = Counter(saved_counts or {}), Counter()
+    popularity = Counter(saved_counts or {})
     for users, items, _ in train_loader:
         if saved_counts is None:
             popularity.update(items.tolist())
-        training_counts.update(users.tolist())
         for user, item in zip(users.tolist(), items.tolist()):
             history[user].add(item)
 
@@ -88,9 +87,7 @@ def _recommendation_metrics(model, train_loader, positives, k):
         ranked, _ = model.recommend_indices(user, k, history[user])
         popular = list(islice((item for item in popular_items if item not in history[user]), k))
         rankings = {"cf": ranked, "popularity": popular}
-        count = training_counts[user]
-        bucket = "0" if count == 0 else "1" if count == 1 else "2-4" if count < 5 else "5+"
-        groups = ("all", "warm_users" if warm_users[user] else "cold_users", f"history_{bucket}")
+        groups = ("all", "warm_users" if warm_users[user] else "cold_users")
         accumulate(rankings, relevant, eligible, groups)
         if warm_users[user] and eligible:
             accumulate(rankings, eligible, eligible, ("warm_users_warm_items",))
@@ -115,8 +112,6 @@ def _recommendation_metrics(model, train_loader, positives, k):
             **summary(name, "all"),
             **{group: summary(name, group) for group in
                ("warm_users", "cold_users", "warm_users_warm_items")},
-            "by_training_history": {bucket: summary(name, f"history_{bucket}")
-                                    for bucket in ("0", "1", "2-4", "5+")},
         }
 
     return {"k": k, "interaction_type": "implicit", **model_summary("cf"),
