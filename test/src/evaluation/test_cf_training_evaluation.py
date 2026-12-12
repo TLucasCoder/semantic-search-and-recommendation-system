@@ -10,9 +10,9 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from src.data.loader import save_cf_split
 from src.evaluation.evalaute_cf import evaluate_checkpoint
-from src.training.metrics import evaluate_metrics, evaluate_test
-from src.training.matrix_factorisation import MatrixFactorisationTrainer
-from src.training.two_tower_nn import TwoTowerModel
+from src.training.metrics.conventional import evaluate_metrics, evaluate_test
+from src.training.models.matrix_factorisation import MatrixFactorisationTrainer
+from src.training.models.two_tower_nn import TwoTowerModel
 
 
 def loader(users, items):

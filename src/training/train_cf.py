@@ -20,18 +20,19 @@ from src.data.loader import (
     load_cf_data, save_cf_split, load_feature_data, file_sha256,
     Default_items, Default_users, PROJECT_ROOT,
 )
-from src.training import metrics as cf_metrics
-from src.training.metrics import (
+from src.training.metrics import conventional as conventional_metrics
+from src.training.metrics import retrieval_rerank as retrieval_rerank_metrics
+from src.training.metrics.conventional import (
     BinaryInteractionMetrics, _recommendation_metrics, evaluate_test,
 )
-from src.training import matrix_factorisation, two_tower_nn, feature_two_tower_nn
+from src.training.models import matrix_factorisation, two_tower_nn, feature_two_tower_nn
 from src.training.retrieval_batches import InteractionTrainingData, RetrievalTrainingData
 # Keep existing imports working.
-from src.training.matrix_factorisation import (
+from src.training.models.matrix_factorisation import (
     BATCH_SIZE, TRAINING_CONFIG, GRID_SEARCH_CONFIG,
     BiasOnlyTrainer, MatrixFactorisationTrainer, embedding_probe, model_from_state,
 )
-from src.training.two_tower_nn import TwoTowerModel
+from src.training.models.two_tower_nn import TwoTowerModel
 
 # Shared splits; model settings live in each model module.
 TRAIN_RATIO = 0.8
@@ -165,14 +166,14 @@ def softmax_cross_entropy_loss(positive_scores, negative_scores):
 
 def evaluate_metrics(model, data_loader, report_groups=False, train_loader=None, ranking_k=10):
     """Forward to the shared evaluator."""
-    return cf_metrics.evaluate_metrics(
+    return conventional_metrics.evaluate_metrics(
         model, data_loader, report_groups=report_groups, train_loader=train_loader,
         ranking_k=ranking_k, recommendation_metrics=_recommendation_metrics)
 
 
 def evaluate_without_embeddings(model, data_loader, report_groups=False, train_loader=None, ranking_k=10):
     """Forward to the MF comparison."""
-    return cf_metrics.evaluate_without_embeddings(
+    return conventional_metrics.evaluate_without_embeddings(
         model, data_loader, report_groups=report_groups, train_loader=train_loader,
         ranking_k=ranking_k, evaluator=evaluate_metrics)
 
@@ -273,7 +274,7 @@ def evaluate_training_validation(model, backend, validation_loader, train_loader
     if retrieval_evaluation is None:
         return backend.evaluate(model, validation_loader, train_loader=train_loader, ranking_k=ranking_k)
     policies = ("trained_items", "catalogue") if backend.uses_history else ("trained_items",)
-    reports = cf_metrics.evaluate_retrieval(
+    reports = retrieval_rerank_metrics.evaluate_retrieval(
         model, retrieval_evaluation, use_history=backend.uses_history, k=ranking_k, policies=policies)
     return {"recommendations": reports["trained_items"], "candidate_policies": reports}
 
@@ -324,7 +325,7 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
         training_data = retrieval_data
     retrieval_validation = None
     if retrieval_data is not None and validation_loader is not None:
-        retrieval_validation = cf_metrics.RetrievalEvaluation(
+        retrieval_validation = retrieval_rerank_metrics.RetrievalEvaluation(
             validation_loader.dataset.tensors, retrieval_data.history, num_items)
     generator = torch.Generator().manual_seed(seed)
     if retrieval_data is not None:
@@ -591,7 +592,7 @@ def run_feature_experiment(feature_dir, output, models=("feature_nn",)):
     torch.set_num_threads(1)
     data = load_feature_data(feature_dir, batch_size=first_backend.batch_size, seed=first_config["seed"])
     training_data = RetrievalTrainingData(data, sample_negative_interactions)
-    test = cf_metrics.RetrievalEvaluation(
+    test = retrieval_rerank_metrics.RetrievalEvaluation(
         data.loaders["test"].dataset.tensors, training_data.history, data.manifest["num_items"])
     output.mkdir(parents=True, exist_ok=False)
     shutil.copytree(PROJECT_ROOT / "src", output / "source/src",
@@ -620,7 +621,7 @@ def run_feature_experiment(feature_dir, output, models=("feature_nn",)):
             output=model_output, data_metadata=metadata, model_type=model_type,
             retrieval_data=training_data, **config)
         policies = ("trained_items", "catalogue") if backend.uses_history else ("trained_items",)
-        test_results = cf_metrics.evaluate_retrieval(
+        test_results = retrieval_rerank_metrics.evaluate_retrieval(
             model, test, use_history=backend.uses_history, k=config["ranking_k"], policies=policies)
         config["batch_size"] = backend.batch_size
         if backend.uses_history:

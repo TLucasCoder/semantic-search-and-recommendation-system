@@ -101,7 +101,7 @@ class MatrixFactorisationTrainer(BiasOnlyTrainer):
 def model_from_state(state):
     """Restore NN, MF, or bias-only weights, including existing checkpoints."""
     if "user_tower.0.weight" in state:
-        from src.training.two_tower_nn import model_from_state as load_nn
+        from src.training.models.two_tower_nn import model_from_state as load_nn
         return load_nn(state)
     num_users = state["user_bias.weight"].shape[0]
     num_items = state["item_bias.weight"].shape[0]

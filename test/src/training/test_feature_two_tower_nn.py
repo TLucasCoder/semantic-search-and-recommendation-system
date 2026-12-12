@@ -7,8 +7,8 @@ import numpy as np
 import torch
 
 from src.data.loader import load_feature_data
-from src.training.feature_two_tower_nn import FeatureTwoTowerModel
-from src.training.matrix_factorisation import model_from_state
+from src.training.models.feature_two_tower_nn import FeatureTwoTowerModel
+from src.training.models.matrix_factorisation import model_from_state
 from src.training.train_cf import softmax_cross_entropy_loss
 
 

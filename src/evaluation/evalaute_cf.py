@@ -1,70 +1,15 @@
 """Evaluate a saved MF or NN checkpoint on its recorded test split."""
 
 import argparse
-from collections import Counter, defaultdict
-from itertools import islice
 import json
 from pathlib import Path
 
-from src.training.metrics import evaluate_metrics, ranking_metrics
+from src.training.metrics.conventional import evaluate_metrics, evaluate_recommendations as evaluate
+from src.training.metrics.common import ranking_metrics
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CHECKPOINT = PROJECT_ROOT / "artifacts/workspace/matrix_factorization_min15/matrix_factorization_model.pth"
 DEFAULT_OUTPUT = PROJECT_ROOT / "artifacts/workspace/evaluation/cf_results.json"
-
-
-def evaluate(recommender, train_loader, validation_loader, test_loader, k=15):
-    """Macro-average top-k metrics over users with relevant unseen test products.
-
-    Exclude all training/validation history. Relevant untrained test items count
-    as misses. Both rankers use the same users, exclusions and trained catalogue.
-    """
-    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
-        raise ValueError("k must be a positive integer.")
-    history, positives = defaultdict(set), defaultdict(set)
-    saved_counts = getattr(getattr(train_loader, "dataset", None), "cf_metadata", {}).get("popularity_counts")
-    popularity = Counter(saved_counts or {})
-    for loader in (train_loader, validation_loader):
-        for users, items, labels in loader:
-            if any(label != 1 for label in labels.tolist()):
-                raise ValueError("Observed history must contain implicit labels of 1.")
-            if loader is train_loader and saved_counts is None:
-                popularity.update(items.tolist())
-            for user, item in zip(users.tolist(), items.tolist()):
-                history[user].add(item)
-    for users, items, labels in test_loader:
-        for user, item, label in zip(users.tolist(), items.tolist(), labels.tolist()):
-            if label != 1:
-                raise ValueError("Test observations must have implicit labels of 1.")
-            if item not in history[user]:
-                positives[user].add(item)
-
-    user_ids = {index: user for user, index in recommender.users.items()}
-    item_ids = recommender.item_ids
-    trained_items = recommender.model.seen_items.tolist()
-    popular_items = sorted((item for item in item_ids if trained_items[item]),
-                           key=lambda item: (-popularity[item], item))
-    totals = {"cf": Counter(), "popularity": Counter()}
-    for user, items in positives.items():
-        results = recommender.recommend(
-            user_ids[user], k=k, exclude_items=[item_ids[item] for item in history[user]])
-        popular = list(islice((item_ids[item] for item in popular_items
-                               if item not in history[user]), k))
-        relevant = {item_ids[item] for item in items}
-        for name, ranked in (("cf", [row["parent_asin"] for row in results]),
-                             ("popularity", popular)):
-            totals[name].update(ranking_metrics(ranked, relevant, k))
-
-    users = len(positives)
-
-    def average(name):
-        return {metric: value / users for metric, value in totals[name].items()} if users else None
-
-    return {
-        "k": k, "interaction_type": "implicit",
-        "users": users, "metrics": average("cf"),
-        "popularity": {"users": users, "metrics": average("popularity")},
-    }
 
 
 def saving_result(result, indent=2, output_path=None):

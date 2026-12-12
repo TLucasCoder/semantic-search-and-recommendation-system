@@ -103,7 +103,13 @@ def verify_run(model_dir):
     import torch
     from src.data.loader import load_cf_split
     from src.model.cf_inference import CFRecommender
-    from src.training.metrics import evaluate_metrics
+    try:
+        from src.training.metrics.conventional import evaluate_metrics
+    except ModuleNotFoundError as error:
+        if error.name != "src.training.metrics.conventional":
+            raise
+        # Frozen v2 source predates the metric partition.
+        from src.training.metrics import evaluate_metrics
 
     torch.set_num_threads(1)
     name = model_dir.name

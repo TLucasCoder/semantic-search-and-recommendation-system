@@ -14,9 +14,10 @@ import torch
 from torch.utils.data import DataLoader
 
 from src.data.loader import FeatureDataset
-from src.training import feature_two_tower_nn
-from src.training.matrix_factorisation import model_from_state
-from src.training.metrics import RetrievalEvaluation, evaluate_retrieval, ranking_metrics
+from src.training.models import feature_two_tower_nn
+from src.training.models.matrix_factorisation import model_from_state
+from src.training.metrics.common import ranking_metrics
+from src.training.metrics.retrieval_rerank import RetrievalEvaluation, evaluate_retrieval
 from src.training.retrieval_batches import RetrievalTrainingData, score_candidates
 from src.training import train_cf as cf
 

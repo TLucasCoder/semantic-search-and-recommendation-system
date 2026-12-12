@@ -3,7 +3,7 @@
 import torch
 import torch.nn as nn
 
-from src.training.matrix_factorisation import BiasOnlyTrainer
+from src.training.models.matrix_factorisation import BiasOnlyTrainer
 
 
 TRAINING_CONFIG = {
@@ -113,7 +113,7 @@ class TwoTowerModel(BiasOnlyTrainer):
 def model_from_state(state):
     """Restore the architecture from the saved embedding and tower shapes."""
     if "item_text_features" in state:
-        from src.training.feature_two_tower_nn import model_from_state as load_feature_model
+        from src.training.models.feature_two_tower_nn import model_from_state as load_feature_model
         return load_feature_model(state)
     model = TwoTowerModel(
         state["user_embedding.weight"].shape[0],

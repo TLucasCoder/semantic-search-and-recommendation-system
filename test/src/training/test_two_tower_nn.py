@@ -10,7 +10,8 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.model.cf_inference import CFRecommender
-from src.training import matrix_factorisation as mf, train_cf as cf, two_tower_nn as nn
+from src.training import train_cf as cf
+from src.training.models import matrix_factorisation as mf, two_tower_nn as nn
 
 
 def loader(users, items):

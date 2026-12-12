@@ -71,13 +71,13 @@ Both models train on
 `retrieval_train`; the later `reranker_train` window is reserved. Validation and
 test use frozen history from both training windows. Checkpoint selection uses
 Recall@200 on their common trained-item catalogue; v3 also reports full-catalogue
-rankings. Settings live separately in `feature_two_tower_nn.py` and
-`two_tower_nn.py`. Candidate/history alignment lives in `retrieval_batches.py`,
-ranking evaluation in `metrics.py`, and the shared training loop in `train_cf.py`.
+rankings. Settings live separately in `models/feature_two_tower_nn.py` and
+`models/two_tower_nn.py`. Candidate/history alignment lives in `retrieval_batches.py`,
+pipeline evaluation in `metrics/retrieval_rerank.py`, and the shared training loop in `train_cf.py`.
 Each experiment saves source, feature fingerprints, configs, epoch history,
 selected checkpoints, and a `comparison.json` report.
 
-Edit `TRAINING_CONFIG`, `GRID_SEARCH_CONFIG`, and `BATCH_SIZE` in `src/training/matrix_factorisation.py` or `src/training/two_tower_nn.py` for the chosen model. Edit `MIN_USER_INTERACTIONS` in `src/data/loader.py` for the history threshold. Set `negative_ratio` (currently `4`), `popularity_ratio` (currently `0.2`, range `0.0` to `1.0`), and `seed` in the model config to control sampling. These settings are recorded in model metadata and also apply to grid search. Add `--prepare_split_only` to prepare CF data without training.
+Edit `TRAINING_CONFIG`, `GRID_SEARCH_CONFIG`, and `BATCH_SIZE` in `src/training/models/matrix_factorisation.py` or `src/training/models/two_tower_nn.py` for the chosen model. Edit `MIN_USER_INTERACTIONS` in `src/data/loader.py` for the history threshold. Set `negative_ratio` (currently `4`), `popularity_ratio` (currently `0.2`, range `0.0` to `1.0`), and `seed` in the model config to control sampling. These settings are recorded in model metadata and also apply to grid search. Add `--prepare_split_only` to prepare CF data without training.
 
 Choose `--model mf` (the default) or `--model nn` for the two-tower neural model. Tqdm displays the active model and epoch. Without `--output`, MF writes to `artifacts/workspace/matrix_factorization` and NN writes to `artifacts/workspace/two_tower_nn`. Both options support `--grid_search` and use their own configuration. NN checkpoints are named `two_tower_nn_model.pth` and `two_tower_nn_model.json`.
 
@@ -91,9 +91,33 @@ split.users.jsonl                # Compact user mapping
 test_results.json                # MF with/without embeddings: test BCE and ranking metrics
 ```
 
-Shared metrics and training-time evaluation live in `src/training/metrics.py`: `evaluate_metrics` evaluates a live MF or NN model and `evaluate_test` evaluates the selected checkpoint after training. The offline CLI remains in `src/evaluation/evalaute_cf.py`, where `evaluate_checkpoint` evaluates a saved split using the shared metrics. Both paths use the same BCE and ranking metric implementations. Model files retain their architectures, hyperparameters, and weight diagnostics.
+Recommendation evaluation is partitioned by protocol under `src/training/`:
 
-Checkpoint selection and grid search maximise validation Recall@K, recorded as `best_validation_recall`; NDCG remains a diagnostic. Grid results are sorted by validation recall. Training calls `evaluate_test` from `src/training/metrics.py` once after checkpoint selection and writes `<output>/test_results.json`. It uses the same `evaluate_metrics` and training-history exclusions as validation. Full MF results are at the top level; the same checkpoint evaluated without its latent dot product is under `without_embeddings`. Both include BCE and `recommendations` with coverage and warm/cold groups. Per-epoch validation comparisons are saved as `history[].validation_without_embeddings` in the model JSON. The training command and grid search support both MF and NN. NN test reports contain BCE and ranking metrics; the embedding ablation comparison applies only to MF. The separate offline evaluator defaults to `matrix_factorization_min15`, writes `artifacts/workspace/evaluation/cf_results.json`, and excludes both training and validation history. Use `--checkpoint` for another run; align evaluation K and history exclusions when comparing results. Existing rating checkpoints require retraining for the implicit objective; regenerate saved splits from the unchanged prepared data. Frozen v1 source and artifacts retain their original rating semantics.
+```text
+training/
+  train_cf.py
+  retrieval_batches.py
+  models/
+    __init__.py
+    matrix_factorisation.py
+    two_tower_nn.py
+    feature_two_tower_nn.py
+  metrics/
+    __init__.py
+    common.py
+    conventional.py
+    retrieval_rerank.py
+```
+
+| Module | Responsibility |
+|---|---|
+| `metrics/conventional.py` | Conventional MF/NN evaluation: BCE/Brier diagnostics, ranking, popularity, warm/cold groups, MF ablation, and checkpoint evaluation. |
+| `metrics/retrieval_rerank.py` | V3 pipeline evaluation: frozen user histories, batched retrieval scoring, candidate policies, and coverage. Reranking evaluation will be added with the reranker. |
+| `metrics/common.py` | Shared binary ranking helper: recall, precision, NDCG, and hit rate. |
+
+The offline CLI remains in `src/evaluation/evalaute_cf.py`; it delegates metric calculation to `metrics/conventional.py`. Its history excludes both training and validation interactions, while conventional training-time evaluation excludes training history only. Frozen v1 retains its original rating metrics in its source snapshot. TF-IDF search evaluation remains separate.
+
+Checkpoint selection and grid search maximise validation Recall@K, recorded as `best_validation_recall`; NDCG remains a diagnostic. Grid results are sorted by validation recall. Conventional training calls `evaluate_test` from `src/training/metrics/conventional.py` once after checkpoint selection and writes `<output>/test_results.json`. It uses the same `evaluate_metrics` and training-history exclusions as validation. Full MF results are at the top level; the same checkpoint evaluated without its latent dot product is under `without_embeddings`. Both include BCE and `recommendations` with coverage and warm/cold groups. Per-epoch validation comparisons are saved as `history[].validation_without_embeddings` in the model JSON. The training command and grid search support both MF and NN. NN test reports contain BCE and ranking metrics; the embedding ablation comparison applies only to MF. The separate offline evaluator defaults to `matrix_factorization_min15`, writes `artifacts/workspace/evaluation/cf_results.json`, and excludes both training and validation history. Use `--checkpoint` for another run; align evaluation K and history exclusions when comparing results. Existing rating checkpoints require retraining for the implicit objective; regenerate saved splits from the unchanged prepared data. Frozen v1 source and artifacts retain their original rating semantics.
 
 Run tests or start the API:
 

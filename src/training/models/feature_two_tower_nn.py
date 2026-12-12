@@ -3,7 +3,7 @@
 import torch
 import torch.nn as nn
 
-from src.training.two_tower_nn import TwoTowerModel
+from src.training.models.two_tower_nn import TwoTowerModel
 
 
 TRAINING_CONFIG = {

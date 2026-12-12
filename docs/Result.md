@@ -140,7 +140,7 @@ Older cohorts/protocols; some referenced checkpoints were overwritten. Treat the
 
 ## Implementation status and next stage
 
-- **Implemented:** MF/NN/v3 share one entry point and epoch loop in `train_cf.py`; configs, batches, and metrics remain separate.
-- **Verified:** 52 tests passed; small seeded CPU runs reproduced pre-refactor weights, losses, and checkpoint selection. Experiment source snapshots are retained.
+- **Implemented:** MF/NN/v3 share one entry point and epoch loop in `train_cf.py`. Conventional evaluation lives in `metrics/conventional.py`; pipeline evaluation in `metrics/retrieval_rerank.py`; common ranking formulas in `metrics/common.py`.
+- **Verified:** 69 training/evaluation regression tests passed after metric partitioning; small seeded CPU runs previously reproduced pre-refactor weights, losses, and checkpoint selection. Experiment source snapshots are retained.
 - **Preserved:** v1/v2 releases contain checkpoints, data mappings/splits, results, source, and checksums. V3 remains a workspace experiment.
 - **Next:** train reranking on the reserved window; compare top-15 NDCG/Recall against retrieval order. No reranker results yet; v3 serving/API integration is pending.
