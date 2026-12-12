@@ -9,18 +9,23 @@ from typing import Callable
 from itertools import product
 import math
 import json
+import shutil
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm.auto import tqdm
 
 
-from src.data.loader import load_cf_data, save_cf_split, Default_items, Default_users, PROJECT_ROOT
+from src.data.loader import (
+    load_cf_data, save_cf_split, load_feature_data, file_sha256,
+    Default_items, Default_users, PROJECT_ROOT,
+)
 from src.training import metrics as cf_metrics
 from src.training.metrics import (
     BinaryInteractionMetrics, _recommendation_metrics, evaluate_test,
 )
-from src.training import matrix_factorisation, two_tower_nn
+from src.training import matrix_factorisation, two_tower_nn, feature_two_tower_nn
+from src.training.retrieval_batches import InteractionTrainingData, RetrievalTrainingData
 # Keep existing imports working.
 from src.training.matrix_factorisation import (
     BATCH_SIZE, TRAINING_CONFIG, GRID_SEARCH_CONFIG,
@@ -176,13 +181,11 @@ def evaluate_without_embeddings(model, data_loader, report_groups=False, train_l
 class ModelBackend:
     """Model hooks and settings for the shared training loop.
 
-    Factories take (num_users, num_items, k_factor, global_mean) and return
-    modules with seen masks and checkpoint names. Evaluators return BCE
-    and ranking reports; diagnostics return JSON-serializable dictionaries.
+    Feature factories also receive the prepared item features.
     """
 
     create_model: Callable
-    evaluate: Callable
+    evaluate: Callable | None
     diagnostics: Callable
     training_config: dict
     grid_search_config: dict
@@ -192,6 +195,7 @@ class ModelBackend:
     compare: Callable | None = None
     comparison_name: str = "without_embeddings"
     uses_k_factor: bool = True
+    uses_history: bool = False
 
 
 MODEL_BACKENDS = {
@@ -227,20 +231,64 @@ MODEL_BACKENDS = {
         display_name="NN (two-tower)",
         batch_size=two_tower_nn.BATCH_SIZE,
     ),
+    "feature_two_tower": ModelBackend(
+        create_model=lambda num_users, num_items, k_factor, global_mean, **options:
+            feature_two_tower_nn.FeatureTwoTowerModel(
+                num_users, num_items, k_factor=k_factor, global_mean=global_mean, **options),
+        evaluate=None,
+        diagnostics=two_tower_nn.embedding_probe,
+        training_config=feature_two_tower_nn.TRAINING_CONFIG,
+        grid_search_config={},
+        checkpoint_name=feature_two_tower_nn.FeatureTwoTowerModel.checkpoint_name,
+        display_name="V3 (feature-aware two-tower)",
+        batch_size=feature_two_tower_nn.BATCH_SIZE,
+        uses_history=True,
+    ),
 }
 
 
-MODEL_ALIASES = {"mf": "matrix_factorisation", "nn": "two_tower_nn"}
+MODEL_ALIASES = {"mf": "matrix_factorisation", "nn": "two_tower_nn",
+                 "feature_nn": "feature_two_tower", "v3": "feature_two_tower"}
+
+
+def create_training_model(backend, num_users, num_items, k_factor, global_mean, retrieval_data=None):
+    options = {}
+    if backend.uses_history:
+        if retrieval_data is None:
+            raise ValueError("The feature-aware model requires prepared feature data.")
+        data = retrieval_data.feature_data
+        config = backend.training_config
+        options = {
+            "hidden_dim": config["hidden_dim"], "category_dim": config["category_dim"],
+            "id_dropout": config["id_dropout"], "item_text_features": data.item_text_features,
+            "item_categories": data.item_categories, "item_category_mask": data.item_category_mask,
+            "num_categories": data.manifest["category_vocabulary_size"],
+            "trained_user_mask": data.trained_user_mask, "trained_item_mask": data.trained_item_mask,
+        }
+    return backend.create_model(num_users, num_items, k_factor, global_mean, **options)
+
+
+def evaluate_training_validation(model, backend, validation_loader, train_loader, ranking_k,
+                                 retrieval_evaluation=None):
+    if retrieval_evaluation is None:
+        return backend.evaluate(model, validation_loader, train_loader=train_loader, ranking_k=ranking_k)
+    policies = ("trained_items", "catalogue") if backend.uses_history else ("trained_items",)
+    reports = cf_metrics.evaluate_retrieval(
+        model, retrieval_evaluation, use_history=backend.uses_history, k=ranking_k, policies=policies)
+    return {"recommendations": reports["trained_items"], "candidate_policies": reports}
 
 
 def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, lr=None,
                 validation_loader=None, weight_decay=None, seed=None, ranking_k=None,
                 negative_ratio=None, output=None, data_metadata=None, test_loader=None,
-                model_type="matrix_factorisation", popularity_ratio=_DEFAULT):
+                model_type="matrix_factorisation", popularity_ratio=_DEFAULT, retrieval_data=None):
+    """Train one model through its batch handler and validation protocol."""
     model_type = MODEL_ALIASES.get(model_type, model_type)
     if model_type not in MODEL_BACKENDS:
         raise ValueError(f"model_type must be one of: {', '.join(MODEL_BACKENDS)}.")
     backend = MODEL_BACKENDS[model_type]
+    if retrieval_data is not None and model_type not in ("two_tower_nn", "feature_two_tower"):
+        raise ValueError("Prepared feature batches support NN and feature-aware NN training.")
     config = backend.training_config
     k_factor = config["k_factor"] if k_factor is None else k_factor
     epochs = config["epochs"] if epochs is None else epochs
@@ -266,15 +314,30 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
         "cuda" if torch.cuda.is_available() else "cpu"
     )
     # Shared user offsets cancel in the candidate softmax.
-    model = backend.create_model(num_users, num_items, k_factor, -math.log(negative_ratio))
+    model = create_training_model(backend, num_users, num_items, k_factor,
+                                  -math.log(negative_ratio), retrieval_data)
     # Held-out purchases only exclude negatives.
-    observed = observed_items_by_user(train_loader, validation_loader, test_loader)
+    if retrieval_data is None:
+        observed = observed_items_by_user(train_loader, validation_loader, test_loader)
+        training_data = InteractionTrainingData(train_loader, num_items, observed, sample_negative_interactions)
+    else:
+        training_data = retrieval_data
+    retrieval_validation = None
+    if retrieval_data is not None and validation_loader is not None:
+        retrieval_validation = cf_metrics.RetrievalEvaluation(
+            validation_loader.dataset.tensors, retrieval_data.history, num_items)
     generator = torch.Generator().manual_seed(seed)
-    positive_count = 0
-    for users, items, labels in train_loader:
-        positive_count += labels.numel()
-        model.seen_users[users] = True
-        model.seen_items[items] = True
+    if retrieval_data is not None:
+        data = retrieval_data.feature_data
+        positive_count = len(retrieval_data.queries["user_indices"])
+        model.seen_users.copy_(data.trained_user_mask)
+        model.seen_items.copy_(data.trained_item_mask)
+    else:
+        positive_count = 0
+        for users, items, labels in train_loader:
+            positive_count += labels.numel()
+            model.seen_users[users] = True
+            model.seen_items[items] = True
     if not positive_count:
         raise ValueError("Cannot train on an empty dataset.")
     model.to(device)
@@ -313,6 +376,17 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
         "best_epoch": None, "best_validation_recall": None, "history": [],
     }
     model.training_metadata["initial_embeddings"] = backend.diagnostics(model)
+    if retrieval_data is not None:
+        model.training_metadata.update(
+            training_partition="retrieval_train", ranking_history="retrieval_train+reranker_train",
+            selection_candidate_policy="trained_items", training_examples=positive_count,
+            negative_exclusion_partitions=list(retrieval_data.feature_data.loaders),
+            negative_sampling_popularity_source="retrieval_train",
+            evaluation_diagnostic="ranking_only",
+            trained_items=int(model.seen_items.sum()), trained_users=int(model.seen_users.sum()))
+    if backend.uses_history:
+        for name in ("hidden_dim", "category_dim", "id_dropout"):
+            model.training_metadata[name] = config[name]
 
     tqdm.write(f"Training model: {backend.display_name} on {device}")
     tqdm.write(str(model.training_metadata["initial_embeddings"]))
@@ -321,27 +395,19 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
         total_loss = 0.0
         examples_seen = 0
         model.train()
-        epoch_loader = sample_negative_interactions(
-            train_loader, num_items, observed, negative_ratio, generator, grouped=True,
-            popularity_ratio=popularity_ratio)
+        epoch_loader = training_data.sample_epoch(negative_ratio, popularity_ratio, generator)
         with tqdm(epoch_loader, desc=f"{backend.display_name} epoch {epoch + 1}/{epochs}", unit="batch") as progress:
-            for user_idx, positive_idx, negative_idx in progress:
-                user_idx = user_idx.to(device)
-                positive_idx = positive_idx.to(device)
-                negative_idx = negative_idx.to(device)
-
+            for batch in progress:
                 optimizer.zero_grad()
-
-                positive_scores = model(user_idx, positive_idx)
-                negative_scores = model(
-                    user_idx.repeat_interleave(negative_ratio), negative_idx.reshape(-1),
-                ).reshape(-1, negative_ratio)
+                positive_scores, negative_scores = training_data.score_batch(
+                    model, batch, device, use_history=backend.uses_history)
                 loss = softmax_cross_entropy_loss(positive_scores, negative_scores)
-
+                if not torch.isfinite(loss):
+                    raise ValueError(f"Non-finite training loss in {model_type}, epoch {epoch + 1}.")
                 loss.backward()
                 optimizer.step()
 
-                batch_size = user_idx.numel()
+                batch_size = positive_scores.numel()
                 total_loss += loss.item() * batch_size
                 examples_seen += batch_size
                 progress.set_postfix(ce=f"{total_loss / examples_seen:.4f}")
@@ -355,17 +421,21 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
         epoch_metrics.update(probe)
 
         if validation_loader is not None:
-            validation = backend.evaluate(model, validation_loader, train_loader=train_loader,
-                                          ranking_k=ranking_k)
+            validation = evaluate_training_validation(
+                model, backend, validation_loader, train_loader, ranking_k, retrieval_validation)
             ranking = validation["recommendations"]
             if not ranking["users"]:
                 raise ValueError("Validation has no unseen observed purchases for checkpoint selection.")
             validation_recall = ranking["metrics"][f"recall@{ranking_k}"]
             if not math.isfinite(validation_recall):
                 raise ValueError("Validation recall is not finite.")
-            epoch_metrics.update(validation_bce=validation["bce"], validation_recall=validation_recall,
+            epoch_metrics.update(validation_recall=validation_recall,
                                  validation_ndcg=ranking["metrics"][f"ndcg@{ranking_k}"],
                                  validation_recommendations=ranking)
+            if "bce" in validation:
+                epoch_metrics["validation_bce"] = validation["bce"]
+            if "candidate_policies" in validation:
+                epoch_metrics["validation"] = validation["candidate_policies"]
             if backend.compare is not None:
                 comparison = backend.compare(
                     model, validation_loader, train_loader=train_loader, ranking_k=ranking_k)
@@ -376,14 +446,20 @@ def train_model(train_loader, num_users, num_items, k_factor=None, epochs=None, 
                 label = backend.comparison_name.replace("_", " ")
                 tqdm.write(f"  Validation {label}: BCE={comparison['bce']:.4f}; "
                            f"metrics={comparison['recommendations']['metrics']}")
-            popularity = ranking["popularity"]
-            tqdm.write(f"  Validation popularity baseline: {popularity['metrics']} "
-                       f"({popularity['users']} users)")
+            if "popularity" in ranking:
+                popularity = ranking["popularity"]
+                tqdm.write(f"  Validation popularity baseline: {popularity['metrics']} "
+                           f"({popularity['users']} users)")
+            if backend.uses_history:
+                catalogue = validation["candidate_policies"]["catalogue"]["metrics"]
+                tqdm.write(f"  Full catalogue validation: {catalogue}")
         model.training_metadata["history"].append(epoch_metrics)
         if validation_loader is not None and validation_recall > best_recall:
             best_recall = validation_recall
             best_state = deepcopy(model.state_dict())
             model.training_metadata.update(best_epoch=epoch + 1, best_validation_recall=best_recall)
+            if retrieval_data is not None:
+                model.validation_results = validation["candidate_policies"]
             if output is not None:
                 save_model(model, Path(output), data_metadata)
 
@@ -495,11 +571,87 @@ def grid_search(train_loader, num_users, num_items, k_factors=None, epochs=None,
     tqdm.write(f"Results saved to {output / 'results.json'}")
     return best_params
 
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def run_feature_experiment(feature_dir, output, models=("feature_nn",)):
+    """Use the shared trainer on frozen features and optional matched NN runs."""
+    training_fields = ("epochs", "k_factor", "lr", "weight_decay", "seed", "ranking_k",
+                       "negative_ratio", "popularity_ratio")
+    first_backend = MODEL_BACKENDS[MODEL_ALIASES.get(models[0], models[0])]
+    first_config = first_backend.training_config
+    for name in models:
+        backend = MODEL_BACKENDS[MODEL_ALIASES.get(name, name)]
+        if backend.batch_size != first_backend.batch_size:
+            raise ValueError("Matched runs must use the same batch size.")
+        for field in training_fields:
+            if backend.training_config[field] != first_config[field]:
+                raise ValueError(f"Matched runs must use the same {field}.")
+    torch.set_num_threads(1)
+    data = load_feature_data(feature_dir, batch_size=first_backend.batch_size, seed=first_config["seed"])
+    training_data = RetrievalTrainingData(data, sample_negative_interactions)
+    test = cf_metrics.RetrievalEvaluation(
+        data.loaders["test"].dataset.tensors, training_data.history, data.manifest["num_items"])
+    output.mkdir(parents=True, exist_ok=False)
+    shutil.copytree(PROJECT_ROOT / "src", output / "source/src",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    metadata = {"feature_directory": str(feature_dir.resolve()), "feature_files": {},
+                "feature_manifest": data.manifest}
+    for path in sorted(feature_dir.iterdir()):
+        if path.is_file():
+            metadata["feature_files"][path.name] = file_sha256(path)
+    write_json(output / "data.json", metadata)
+    report = {
+        "status": "running", "selection_candidate_policy": "trained_items", "ranking_k": first_config["ranking_k"],
+        "comparison_policy": "Same retrieval window, negatives, seed, epochs, batch size, exclusions, and trained candidate catalogue.",
+        "feature_manifest": data.manifest, "models": {},
+    }
+    for name in models:
+        model_type = MODEL_ALIASES.get(name, name)
+        backend = MODEL_BACKENDS[model_type]
+        config = {}
+        for field in training_fields:
+            config[field] = backend.training_config[field]
+        model_output = output / name
+        model = train_model(
+            training_data.positive_loader, data.manifest["num_users"], data.manifest["num_items"],
+            validation_loader=data.loaders["validation"], test_loader=data.loaders["test"],
+            output=model_output, data_metadata=metadata, model_type=model_type,
+            retrieval_data=training_data, **config)
+        policies = ("trained_items", "catalogue") if backend.uses_history else ("trained_items",)
+        test_results = cf_metrics.evaluate_retrieval(
+            model, test, use_history=backend.uses_history, k=config["ranking_k"], policies=policies)
+        config["batch_size"] = backend.batch_size
+        if backend.uses_history:
+            for field in ("hidden_dim", "category_dim", "id_dropout"):
+                config[field] = backend.training_config[field]
+        write_json(model_output / "training_config.json", config)
+        write_json(model_output / "validation_results.json", model.validation_results)
+        write_json(model_output / "test_results.json", test_results)
+        report["models"][name] = {
+            "config": config, "best_epoch": model.training_metadata["best_epoch"],
+            "checkpoint": str((model_output / f"{model.checkpoint_name}.pth").resolve()),
+            "validation": model.validation_results, "test": test_results,
+            "history": model.training_metadata["history"],
+        }
+        write_json(output / "comparison.json", report)
+    report["status"] = "complete"
+    write_json(output / "comparison.json", report)
+    print(f"Saved experiment results to {output / 'comparison.json'}")
+    return report
+
+
 def main() -> None:
-    parser = ArgumentParser()
+    parser = ArgumentParser(description="Train MF, ID-only NN, or feature-aware NN.")
     parser.add_argument('--model', '--model_type', type=str.lower, default='mf',
-                        choices=('mf', 'nn', 'matrix_factorisation', 'two_tower_nn'),
-                        help='Train MF (default) or the two-tower NN')
+                        choices=('mf', 'nn', 'feature_nn', 'v3', 'matrix_factorisation',
+                                 'two_tower_nn', 'feature_two_tower'),
+                        help='Train MF (default), ID-only NN, or feature-aware NN (v3)')
+    parser.add_argument('--feature-dir', '--feature_dir', type=Path,
+                        help='Prepared feature bundle; required for v3, optional for a matched NN run')
+    parser.add_argument('--compare-nn', action='store_true',
+                        help='Train v3 and a matched ID-only NN on the same feature bundle')
     parser.add_argument('--input_items', type=str, default=Default_items,
                         help='Path to the input items file')
     parser.add_argument('--input_users', type=str, default=Default_users,
@@ -518,6 +670,30 @@ def main() -> None:
     model_type = MODEL_ALIASES.get(args.model, args.model)
     backend = MODEL_BACKENDS[model_type]
     config = backend.training_config
+    if backend.uses_history and args.feature_dir is None:
+        parser.error('--model feature_nn requires --feature-dir with a prepared feature bundle')
+    if args.compare_nn and not backend.uses_history:
+        parser.error('--compare-nn requires --model feature_nn (or v3)')
+    if args.feature_dir is not None:
+        if model_type not in ('two_tower_nn', 'feature_two_tower'):
+            parser.error('--feature-dir supports --model nn or feature_nn')
+        if args.grid_search or args.prepare_split_only or args.split_path is not None:
+            parser.error('Feature bundles already contain frozen splits; split preparation and grid search are unsupported')
+        if (args.input_interactions is not None or Path(args.input_items) != Default_items
+                or Path(args.input_users) != Default_users):
+            parser.error('--feature-dir uses bundled inputs; remove --input_items, --input_users, and --input_interactions overrides')
+        output = args.output or PROJECT_ROOT / "artifacts/workspace/v3/experiments" / model_type
+        if args.compare_nn:
+            models = ('nn', 'feature_nn')
+        elif backend.uses_history:
+            models = ('feature_nn',)
+        else:
+            models = ('nn',)
+        try:
+            run_feature_experiment(args.feature_dir, output, models)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
     if args.output is None:
         args.output = PROJECT_ROOT / "artifacts/workspace" / backend.checkpoint_name.removesuffix("_model")
     try:

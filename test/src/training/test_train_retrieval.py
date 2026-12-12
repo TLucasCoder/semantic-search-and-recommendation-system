@@ -1,4 +1,9 @@
 from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from io import StringIO
+import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,8 +17,8 @@ from src.data.loader import FeatureDataset
 from src.training import feature_two_tower_nn
 from src.training.matrix_factorisation import model_from_state
 from src.training.metrics import RetrievalEvaluation, evaluate_retrieval, ranking_metrics
-from src.training.retrieval_batches import RetrievalTrainingData
-from src.training.train_retrieval import create_model, score_candidates, train_retriever
+from src.training.retrieval_batches import RetrievalTrainingData, score_candidates
+from src.training import train_cf as cf
 
 
 def feature_data():
@@ -43,11 +48,14 @@ class TestRetrievalTraining(unittest.TestCase):
         torch.set_num_threads(1)
         torch.manual_seed(7)
         self.data = feature_data()
-        self.training = RetrievalTrainingData(self.data)
+        self.training = RetrievalTrainingData(self.data, cf.sample_negative_interactions)
 
     def model(self, kind):
         config = {**feature_two_tower_nn.TRAINING_CONFIG, "k_factor": 3, "hidden_dim": 5, "id_dropout": 0}
-        return create_model(self.data, kind, config)
+        backend = cf.MODEL_BACKENDS[cf.MODEL_ALIASES[kind]]
+        with patch.dict(backend.training_config, config):
+            return cf.create_training_model(backend, 2, 6, config["k_factor"],
+                                            -math.log(config["negative_ratio"]), self.training)
 
     def test_sampling_keeps_query_history_and_excludes_all_known_purchases(self):
         expected = {}
@@ -116,14 +124,73 @@ class TestRetrievalTraining(unittest.TestCase):
         config = {**feature_two_tower_nn.TRAINING_CONFIG, "epochs": 2, "ranking_k": 2}
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "run"
-            with patch.object(feature_two_tower_nn, "TRAINING_CONFIG", config), patch.object(feature_two_tower_nn, "BATCH_SIZE", 2):
-                result = train_retriever(self.data, self.training, validation, test, output, "feature_nn", {})
+            backend = cf.MODEL_BACKENDS["feature_two_tower"]
+            with patch.dict(backend.training_config, config):
+                result = cf.train_model(
+                    self.training.positive_loader, 2, 6, output=output, model_type="feature_nn",
+                    validation_loader=self.data.loaders["validation"], test_loader=self.data.loaders["test"],
+                    retrieval_data=self.training, data_metadata={})
             saved = torch.load(output / "feature_two_tower_model.pth", weights_only=True)
             model = model_from_state(saved["state_dict"])
             actual = evaluate_retrieval(model, validation, use_history=True, k=2)
             self.assertEqual(len(saved["training"]["history"]), 2)
-            self.assertEqual(result["validation"]["trained_items"]["metrics"], actual["trained_items"]["metrics"])
-            self.assertEqual(saved["training"]["best_epoch"], result["best_epoch"])
+            self.assertEqual(result.validation_results["trained_items"]["metrics"], actual["trained_items"]["metrics"])
+            self.assertEqual(saved["training"]["best_epoch"], result.training_metadata["best_epoch"])
+
+    def test_cli_routes_feature_training_and_matched_comparison(self):
+        cases = (("v3", [], ("feature_nn",)), ("feature_nn", ["--compare-nn"], ("nn", "feature_nn")),
+                 ("nn", [], ("nn",)))
+        for model, flags, expected in cases:
+            args = ["train_cf", "--model", model, "--feature-dir", "features", "--output", "experiment", *flags]
+            with self.subTest(model=model, flags=flags), patch("sys.argv", args), \
+                    patch.object(cf, "run_feature_experiment") as run, patch.object(cf, "load_cf_data") as legacy:
+                cf.main()
+                run.assert_called_once_with(Path("features"), Path("experiment"), expected)
+                legacy.assert_not_called()
+
+    def test_cli_rejects_incompatible_feature_options_before_loading(self):
+        cases = (
+            ["--model", "v3"],
+            ["--model", "nn", "--compare-nn"],
+            ["--model", "mf", "--feature-dir", "features"],
+            ["--model", "v3", "--feature-dir", "features", "--grid_search"],
+            ["--model", "v3", "--feature-dir", "features", "--prepare_split_only"],
+            ["--model", "v3", "--feature-dir", "features", "--input_items", "other.jsonl"],
+        )
+        for flags in cases:
+            with self.subTest(flags=flags), patch("sys.argv", ["train_cf", *flags]), \
+                    patch.object(cf, "load_cf_data") as legacy, patch.object(cf, "load_feature_data") as features, \
+                    redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                cf.main()
+            self.assertEqual(error.exception.code, 2)
+            legacy.assert_not_called()
+            features.assert_not_called()
+
+    def test_cli_runs_both_feature_models_through_the_shared_trainer(self):
+        backends = {}
+        for name in ("two_tower_nn", "feature_two_tower"):
+            backend = cf.MODEL_BACKENDS[name]
+            config = {**backend.training_config, "epochs": 1, "ranking_k": 2}
+            backends[name] = replace(backend, training_config=config, batch_size=2)
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            features = root / "features"
+            features.mkdir()
+            output = root / "experiment"
+            args = ["train_cf", "--model", "v3", "--compare-nn", "--feature-dir", str(features), "--output", str(output)]
+            with patch.dict(cf.MODEL_BACKENDS, backends), patch.object(cf, "load_feature_data", return_value=self.data), \
+                    patch.object(cf, "train_model", wraps=cf.train_model) as train, patch("sys.argv", args), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                cf.main()
+            report = json.loads((output / "comparison.json").read_text())
+            self.assertEqual(report["status"], "complete")
+            self.assertEqual(set(report["models"]), {"nn", "feature_nn"})
+            self.assertEqual(train.call_count, 2)
+            for name in report["models"]:
+                self.assertTrue((output / name / "validation_results.json").is_file())
+                self.assertTrue((output / name / "test_results.json").is_file())
+                saved = torch.load(report["models"][name]["checkpoint"], weights_only=True, map_location="cpu")
+                self.assertEqual(saved["training"]["best_epoch"], 1)
 
 
 if __name__ == "__main__":

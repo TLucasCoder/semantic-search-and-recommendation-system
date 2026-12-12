@@ -60,16 +60,20 @@ python -m src.evaluation.evalaute_cf
 Train v3 and a matched ID-only NN baseline using the prepared feature bundle:
 
 ```powershell
-python -m src.training.train_retrieval --feature-dir artifacts/workspace/v3/feature_data_v1 --output artifacts/workspace/v3/experiments/retrieval_v1
+python -m src.training.train_cf --model v3 --compare-nn --feature-dir artifacts/workspace/v3/feature_data_v1 --output artifacts/workspace/v3/experiments/retrieval_v2
 ```
 
-Choose a new output directory for each experiment. Both models train on
+`train_cf.py` is the single training entry point for MF, NN, and v3. Use
+`--model v3` (or `feature_nn`) with `--feature-dir` for the feature-aware model;
+add `--compare-nn` for the matched baseline. Use `--model nn --feature-dir ...`
+to train that baseline alone. Choose a new output directory for each experiment.
+Both models train on
 `retrieval_train`; the later `reranker_train` window is reserved. Validation and
 test use frozen history from both training windows. Checkpoint selection uses
 Recall@200 on their common trained-item catalogue; v3 also reports full-catalogue
 rankings. Settings live separately in `feature_two_tower_nn.py` and
 `two_tower_nn.py`. Candidate/history alignment lives in `retrieval_batches.py`,
-ranking evaluation in `metrics.py`, and the training loop in `train_retrieval.py`.
+ranking evaluation in `metrics.py`, and the shared training loop in `train_cf.py`.
 Each experiment saves source, feature fingerprints, configs, epoch history,
 selected checkpoints, and a `comparison.json` report.
 
