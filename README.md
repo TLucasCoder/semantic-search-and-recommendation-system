@@ -1,155 +1,88 @@
 # Product Search and Recommendation
 
-A prototype using Amazon Electronics metadata and reviews for TF-IDF product search and collaborative recommendations.
+A product discovery prototype for an electronics catalogue: search by text, explore similar products, and generate personalised recommendations from review-derived interaction history.
 
-## Implemented
+The project covers catalogue preparation, lexical search, collaborative recommendation, feature-aware candidate retrieval and a separately trained reranker. It uses Amazon Electronics metadata and reviews to develop and evaluate the system offline.
 
-- **Data preparation:** extract catalogue products and matching reviews, validate records, deduplicate user/product pairs, and create ID mappings.
-- **TF-IDF:** search product text and retrieve similar products using unigrams and bigrams.
-- **Collaborative filtering:** PyTorch matrix factorisation and two-tower neural models train with sampled softmax cross entropy over one positive and its sampled negatives. The existing `bpr_loss` function remains available for future use.
-- **Without-embeddings comparison:** evaluate the same MF model with its latent dot product disabled, keeping its learned global offset and user/item biases. This comparison performs no additional training. Existing bias-only checkpoints remain available for historical comparisons.
-- **User filtering:** retain users meeting a minimum training-interaction count, compact their indices, and preserve the original chronological split boundaries.
-- **Implicit interactions:** every recorded review is an observed purchase (`1`), regardless of its rating. Unobserved pairs supply negative labels (`0`); confidence and satisfaction are not encoded. Source datasets remain unchanged.
-- **Negative sampling:** `sample_negative_interactions` resamples four negatives per positive each epoch, with replacement. Training groups each positive with its negatives for cross entropy. `popularity_ratio` is currently `0.2`: 20% popularity-weighted draws and 80% uniform draws in expectation. Popularity uses training counts; sampling falls back to uniform when eligible popularity is zero. All known train/validation/test purchases are excluded from negatives. Users with no unobserved items raise an error. Binary and pairwise sampling modes remain available.
-- **Validation:** BCE and ranking metrics for MF with and without embeddings, plus popularity ranking metrics, are displayed and saved every epoch under `no_grad()`. Highest validation Recall@K selects the saved MF or NN model; all held-out reviews are relevant.
-- **Evaluation:** after training (or grid search), the selected checkpoint's test BCE, Brier score, and NDCG/recall/precision/hit rate against a popularity baseline are displayed and saved using its verified split.
-- **API:** FastAPI endpoints for search, similar products, user recommendations, and health checks.
+[Results and decision history](docs/Result.md) · [Running the project](docs/RUNNING.md) · [V3 architecture and inference](docs/V3_RERANKER.md)
 
-## Run
+## Product capabilities
 
-Generated outputs live under one root:
+| User task | Implementation | Current interface |
+| --- | --- | --- |
+| Find products from a text query | TF-IDF search over product text | Python; legacy HTTP endpoints |
+| Explore products similar to an item | Item-to-item TF-IDF similarity | Python; legacy HTTP endpoints |
+| Discover products from interaction history | Feature-aware two-tower retrieval followed by MLP reranking | V3 Python inference |
 
-```text
-artifacts/
-  release/v1/     # Frozen models, data snapshots, source, and evaluation results
-  release/v2/     # Frozen implicit MF and ID-only NN checkpoints and verified results
-  workspace/      # Active training runs, experiments, and evaluation pools
+V3 training, offline evaluation and unified Python inference are implemented. Integrating V3 into the HTTP API and building a user-facing demo are the next delivery steps. The existing API serves earlier models and needs import-path repairs before reuse; it is not the V3 serving layer.
+
+## How recommendations work
+
+```mermaid
+flowchart LR
+    H[Earlier user interactions] --> U[User tower]
+    P[Product IDs, text and categories] --> I[Item tower]
+    U --> R[Retrieval scores]
+    I --> R
+    R --> C[Top 200 candidates]
+    C --> M[MLP reranker]
+    H --> F[Text similarity and historical popularity]
+    F --> M
+    M --> O[Top 15 recommendations]
 ```
 
-Training, inference, and evaluation defaults use `artifacts/workspace/`.
-Release files preserve their original provenance and checksums. To evaluate v1,
-pass `--checkpoint artifacts/release/v1/cf/matrix_factorization_model.pth`;
-the loader resolves bundled mappings and split files after relocation.
+The retriever learns user and item representations for candidate discovery. The reranker receives both 32-dimensional tower outputs, the retrieval logit, history–item text similarity and normalised historical popularity. Its MLP maps `67 → 64 → 32 → 1` with ReLU between hidden layers.
 
-V2 packages the existing workspace MF and NN runs without retraining. Its
-`README.md` documents bundled mappings, splits, actual training settings, and
-verification commands. `python -m scripts.package_v2` creates the bundle and
-refuses to overwrite an existing release.
+The two models have separate training windows, configurations and checkpoints. Retrieval parameters stay frozen during reranker training; the models are composed at inference. Histories use strictly earlier events, and evaluation retains relevant items missed by retrieval as misses.
 
-Run commands from the project root with PyTorch, NumPy, SciPy, scikit-learn, joblib, and tqdm installed. The API additionally requires `api/requirements.txt`.
+## Measured outcomes
 
-Prepare an interaction-ranked catalogue and CF data:
+**Search:** unigram TF-IDF achieved **0.7942 NDCG@10** on 30 queries with 747 pooled query/product judgments, outperforming the unigram-plus-bigram configuration. Recall is measured against the judged pool, not exhaustive catalogue relevance.
 
-```powershell
-python -m scripts.count_product_interactions
-python -m scripts.prepare_catalogue --strategy interaction-focused --count 2000
-python -m scripts.prepare_review --strategy interaction-focused --count 2000
-python -m scripts.prepare_cf --strategy interaction-focused --count 2000
-```
+**Candidate retrieval:** adding product content and user-history features improved matched ID-only NN test Recall@200 from **8.87% to 11.87%**, using identical training windows and the same 1,634 eligible items. V3 also supports the full 2,000-item catalogue, where Recall@200 is **12.84%**.
 
-Train and evaluate:
+**Final ranking:** on identical top-200 candidate pools for 6,966 test users:
 
-```powershell
-python -m src.training.train_TF-IDF
-python -m src.evaluation.evaluate_tfidf --pool artifacts/workspace/evaluation/tfidf_pool/pool.json --judgments artifacts/workspace/evaluation/tfidf_pool/judgments.csv
-python -m src.training.train_cf --output artifacts/workspace/matrix_factorization_min15
-python -m src.training.train_cf --model nn
-python -m src.evaluation.evalaute_cf
-```
+| Metric | Retrieval order | With MLP reranking |
+| --- | ---: | ---: |
+| Recall@15 | 1.27% | **2.86%** |
+| NDCG@15 | 0.00525 | **0.01428** |
+| Precision@15 | 0.161% | **0.350%** |
+| Hit Rate@15 | 2.28% | **4.98%** |
 
-Train v3 and a matched ID-only NN baseline using the prepared feature bundle:
+All **67,174 reserved events** contributed to reranker training. Validation NDCG@15 selected epoch 6; test metrics were computed after selection. Saved-checkpoint reevaluation reproduced the reported test metrics. These are offline benchmark outcomes, not measured conversion or customer-satisfaction improvements.
 
-```powershell
-python -m src.training.train_cf --model v3 --compare-nn --feature-dir artifacts/workspace/v3/feature_data_v1 --output artifacts/workspace/v3/experiments/retrieval_v2
-```
+Full protocols, earlier baselines and artifact references are in the [results report](docs/Result.md).
 
-`train_cf.py` is the single training entry point for MF, NN, and v3. Use
-`--model v3` (or `feature_nn`) with `--feature-dir` for the feature-aware model;
-add `--compare-nn` for the matched baseline. Use `--model nn --feature-dir ...`
-to train that baseline alone. Choose a new output directory for each experiment.
-Both models train on
-`retrieval_train`; the later `reranker_train` window is reserved. Validation and
-test use frozen history from both training windows. Checkpoint selection uses
-Recall@200 on their common trained-item catalogue; v3 also reports full-catalogue
-rankings. Settings live separately in `models/feature_two_tower_nn.py` and
-`models/two_tower_nn.py`. Candidate/history alignment lives in `retrieval_batches.py`,
-pipeline evaluation in `metrics/retrieval_rerank.py`, and the shared training loop in `train_cf.py`.
-Each experiment saves source, feature fingerprints, configs, epoch history,
-selected checkpoints, and a `comparison.json` report.
+## Engineering decisions
 
-Edit `TRAINING_CONFIG`, `GRID_SEARCH_CONFIG`, and `BATCH_SIZE` in `src/training/models/matrix_factorisation.py` or `src/training/models/two_tower_nn.py` for the chosen model. Edit `MIN_USER_INTERACTIONS` in `src/data/loader.py` for the history threshold. Set `negative_ratio` (currently `4`), `popularity_ratio` (currently `0.2`, range `0.0` to `1.0`), and `seed` in the model config to control sampling. These settings are recorded in model metadata and also apply to grid search. Add `--prepare_split_only` to prepare CF data without training.
+| Observed issue | Decision and evidence |
+| --- | --- |
+| Predicting review ratings did not produce strong product rankings | Evaluated against popularity and moved from rating regression to review-derived positive events and sampled ranking objectives. |
+| More complex collaborative models could still rely on popularity | Compared MF, ID-only NN, popularity and MF with its latent interaction disabled. |
+| ID-only retrieval could not represent unseen item IDs meaningfully | Added product text, categories and causal user-history features; measured the gain against a matched NN baseline. |
+| Candidate discovery and top-15 ordering have different goals | Selected retrieval by Recall@200 and trained a separate BPR reranker selected by NDCG@15. |
+| Repeated frozen feature computation increases training work | Cached item tower outputs, query vectors and candidate scalar features; assembled MLP inputs per batch. |
+| Model/data mismatches can invalidate inference and comparisons | Saved split membership, feature fingerprints, model configurations, source snapshots and checkpoint provenance. |
 
-Choose `--model mf` (the default) or `--model nn` for the two-tower neural model. Tqdm displays the active model and epoch. Without `--output`, MF writes to `artifacts/workspace/matrix_factorization` and NN writes to `artifacts/workspace/two_tower_nn`. Both options support `--grid_search` and use their own configuration. NN checkpoints are named `two_tower_nn_model.pth` and `two_tower_nn_model.json`.
+## Dataset and interpretation
 
-The MF output directory contains:
+The prepared catalogue contains **2,000 products and 31,218 retained users**. The chronological split has 335,868 training, 12,196 validation and 11,599 test events; V3 reserves the later 67,174 training events for reranking.
 
-```text
-matrix_factorization_model.pth   # Best checkpoint
-matrix_factorization_model.json  # Settings, selected epoch, and metric history
-split.pt                         # Saved observed-only binary train/validation/test tensors
-split.users.jsonl                # Compact user mapping
-test_results.json                # MF with/without embeddings: test BCE and ranking metrics
-```
+The dataset contains reviews and product metadata. It provides no impression, viewing, click, cart or transaction event stream. A review is used as a positive interaction proxy; an unobserved item is not a confirmed dislike, and lack of a review does not establish lack of relevance. This limits both the behavioural signal available for training and the interpretation of offline recommendation metrics.
 
-Recommendation evaluation is partitioned by protocol under `src/training/`:
+Cold-item retrieval remains a substantial limitation: approximately 48% of test interactions involve items unseen during retrieval training. Existing negative sampling also excludes held-out positive identities, catalogue selection uses dataset-wide activity, and both stages reuse the validation partition. These benchmark limitations are [documented explicitly](docs/V3_RERANKER.md#inherited-leakage-and-interpretation-limits). They constrain the claims made from the results; their individual effects have not all been isolated.
 
-```text
-training/
-  train_cf.py
-  retrieval_batches.py
-  models/
-    __init__.py
-    matrix_factorisation.py
-    two_tower_nn.py
-    feature_two_tower_nn.py
-  metrics/
-    __init__.py
-    common.py
-    conventional.py
-    retrieval_rerank.py
-```
+## Explore the implementation
 
-| Module | Responsibility |
-|---|---|
-| `metrics/conventional.py` | Conventional MF/NN evaluation: BCE/Brier diagnostics, ranking, popularity, warm/cold groups, MF ablation, and checkpoint evaluation. |
-| `metrics/retrieval_rerank.py` | V3 pipeline evaluation: frozen user histories, batched retrieval scoring, candidate policies, and coverage. Reranking evaluation will be added with the reranker. |
-| `metrics/common.py` | Shared binary ranking helper: recall, precision, NDCG, and hit rate. |
+| Area | Location |
+| --- | --- |
+| Catalogue, review and feature preparation | [scripts/](scripts/) |
+| Data loading and chronological features | [src/data/](src/data/) |
+| Retrieval and reranker training | [src/training/](src/training/) |
+| Offline evaluation | [src/evaluation/](src/evaluation/) |
+| Search and recommendation inference | [src/model_inference/](src/model_inference/) |
+| Legacy HTTP API | [api/](api/) |
+| Tests | [test/](test/) |
 
-The offline CLI remains in `src/evaluation/evalaute_cf.py`; it delegates metric calculation to `metrics/conventional.py`. Its history excludes both training and validation interactions, while conventional training-time evaluation excludes training history only. Frozen v1 retains its original rating metrics in its source snapshot. TF-IDF search evaluation remains separate.
-
-Checkpoint selection and grid search maximise validation Recall@K, recorded as `best_validation_recall`; NDCG remains a diagnostic. Grid results are sorted by validation recall. Conventional training calls `evaluate_test` from `src/training/metrics/conventional.py` once after checkpoint selection and writes `<output>/test_results.json`. It uses the same `evaluate_metrics` and training-history exclusions as validation. Full MF results are at the top level; the same checkpoint evaluated without its latent dot product is under `without_embeddings`. Both include BCE and `recommendations` with coverage and warm/cold groups. Per-epoch validation comparisons are saved as `history[].validation_without_embeddings` in the model JSON. The training command and grid search support both MF and NN. NN test reports contain BCE and ranking metrics; the embedding ablation comparison applies only to MF. The separate offline evaluator defaults to `matrix_factorization_min15`, writes `artifacts/workspace/evaluation/cf_results.json`, and excludes both training and validation history. Use `--checkpoint` for another run; align evaluation K and history exclusions when comparing results. Existing rating checkpoints require retraining for the implicit objective; regenerate saved splits from the unchanged prepared data. Frozen v1 source and artifacts retain their original rating semantics.
-
-Run tests or start the API:
-
-```powershell
-python -m unittest discover -s test -t .
-uvicorn api.main:app --reload
-```
-
-Tests mirror the source and script directories:
-
-```text
-test/
-  src/
-    data/          # CF loading and saved splits
-    training/      # CF training
-    evaluation/    # CF and TF-IDF evaluation
-  scripts/         # Data preparation and interaction strategy
-```
-
-Keep `-t .` when discovering tests so imports resolve from the project root. To run one group or file:
-
-```powershell
-python -m unittest discover -s test/src/data -t .
-python -m unittest test.scripts.test_prepare_cf
-```
-
-API model locations can be set through `TFIDF_MODEL_DIR`, `MF_CHECKPOINT`, `MF_USERS_PATH`, and `MF_ITEMS_PATH`. Filtered CF checkpoints require their matching compact users mapping.
-
-## Evaluation notes
-
-The loader preserves the chronological split and user filtering on observed reviews only. Negatives exist only in each epoch loader and are never saved into the observed split. `train_cross_entropy_loss` is averaged over positive examples, each competing against its sampled negatives; this is a sampled-candidate objective, without a sampling-probability correction. History records `training_examples` and `training_candidates`. Validation/test BCE and Brier scores cover observed positives only and remain auxiliary diagnostics. Recall selects checkpoints; ranking metrics compare models. Shared user biases and the global offset cancel in the candidate softmax. Recommendation scores are ranking logits, not calibrated purchase probabilities or star ratings.
-
-Popularity counts use the full training partition before user filtering. Previously reviewed products are excluded from recommendations. TF-IDF relevance evaluation pools results from multiple saved runs for human grading; see the [pooling workflow](docs/TFIDF_EVALUATION.md) to create the pool and judgments before evaluation. Title self-retrieval requires explicit `--title-proxy` and is only a pipeline check. Current text retrieval is lexical TF-IDF.
-
-Generated data and model artifacts are excluded from Git. Further details: [CF workflow](docs/cf_evaluation.md), [interaction preparation](docs/INTERACTION_STRATEGY.md), and [TF-IDF evaluation](docs/TFIDF_EVALUATION.md).
+Start with the [run guide](docs/RUNNING.md) for dependencies, artifact requirements, commands and current setup limitations. Generated datasets and model artifacts are excluded from Git; frozen releases and active experiment outputs are kept separately under `artifacts/release/` and `artifacts/workspace/` when available locally.
