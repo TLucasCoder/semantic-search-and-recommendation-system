@@ -10,11 +10,11 @@ The project covers catalogue preparation, lexical search, collaborative recommen
 
 | User task | Implementation | Current interface |
 | --- | --- | --- |
-| Find products from a text query | TF-IDF search over product text | Python; legacy HTTP endpoints |
-| Explore products similar to an item | Item-to-item TF-IDF similarity | Python; legacy HTTP endpoints |
-| Discover products from interaction history | Feature-aware two-tower retrieval followed by MLP reranking | V3 Python inference |
+| Find products from a text query | TF-IDF search over product text | Python and HTTP API |
+| Explore products similar to an item | Item-to-item TF-IDF similarity | Python and HTTP API |
+| Discover products from interaction history | Feature-aware two-tower retrieval followed by MLP reranking | V3 Python inference and HTTP API |
 
-V3 training, offline evaluation and unified Python inference are implemented. Integrating V3 into the HTTP API and building a user-facing demo are the next delivery steps. The existing API serves earlier models and needs import-path repairs before reuse; it is not the V3 serving layer.
+V3 training, offline evaluation, unified Python inference and the HTTP API are implemented. The API constructs training-only user profiles, excludes prior interactions automatically and returns product details. See the [API guide](api/README.md) for launch instructions and available routes. A user-facing demo and distributable serving bundle are the next delivery steps.
 
 ## How recommendations work
 
@@ -82,7 +82,7 @@ Cold-item retrieval remains a substantial limitation: approximately 48% of test 
 | Retrieval and reranker training | [src/training/](src/training/) |
 | Offline evaluation | [src/evaluation/](src/evaluation/) |
 | Search and recommendation inference | [src/model_inference/](src/model_inference/) |
-| Legacy HTTP API | [api/](api/) |
+| HTTP API with V3 recommendations | [api/](api/) |
 | Tests | [test/](test/) |
 
 Start with the [run guide](docs/RUNNING.md) for dependencies, artifact requirements, commands and current setup limitations. Generated datasets and model artifacts are excluded from Git; frozen releases and active experiment outputs are kept separately under `artifacts/release/` and `artifacts/workspace/` when available locally.

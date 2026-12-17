@@ -14,6 +14,8 @@ snapshot. Retrieval weights are loaded from a separate, fingerprint-verified fil
 | `src/training/train_reranker.py` | BPR training, validation selection and experiment outputs |
 | `src/evaluation/evaluate_reranker.py` | Shared-pool retrieval/reranking comparison and standalone evaluation CLI |
 | `src/model_inference/v3_inference.py` | Load both checkpoints and retrieve, then rerank |
+| `src/model_inference/v3_service.py` | External-ID serving, fixed training-history profiles, exclusions and catalogue details |
+| `api/main.py` | HTTP routes for V3 recommendations, profiles/history, product details and TF-IDF search |
 | `test/src/training/test_reranker.py` | Architecture, gradient, chronology, ranking and end-to-end checks |
 
 ```text
@@ -150,6 +152,11 @@ Results contain item index, external product ID, raw reranker score and retrieva
 logit. An optional normalised `popularity` vector supports an updated historical
 snapshot. The default saved snapshot is intended for times after the training
 window. Updating online history/popularity is the caller's responsibility.
+
+For HTTP clients, the [API](../api/README.md) constructs the mean text history and
+exclusions from both training windows at startup. Requests supply external user
+and product IDs. Profiles remain fixed after the training window; unknown users
+receive 404. Neither validation/test events nor HTTP requests update the snapshot.
 
 ## Inherited leakage and interpretation limits
 

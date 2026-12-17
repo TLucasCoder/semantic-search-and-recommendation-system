@@ -6,7 +6,7 @@ Operational reference for [Product Search and Recommendation](../README.md). For
 
 Use Python with PyTorch, NumPy, SciPy, scikit-learn, joblib and tqdm installed; the root `requirement.txt` is currently empty. The API dependencies are listed separately in `api/requirements.txt`. Data and generated model artifacts are excluded from Git, so a fresh clone also needs the source dataset and preparation steps, or matching prepared artifacts.
 
-V3 is available through Python inference. The legacy HTTP API still serves MF and TF-IDF and has stale `src.model` imports that need repair. Some legacy tests share those imports. The API launch and full-suite commands below describe the development workflow; they are not yet a verified clean-install quick start.
+V3 is available through Python inference and the HTTP API. The API serves TF-IDF search and V3 recommendations with automatic history construction/exclusions; see the [API guide](../api/README.md). Its routes have been checked over HTTP using the real workspace checkpoints. Some older model tests still import `src.model`, so full-suite cleanup and dependency locking remain packaging work.
 
 ## Run
 
@@ -147,7 +147,7 @@ python -m unittest discover -s test/src/data -t .
 python -m unittest test.scripts.test_prepare_cf
 ```
 
-API model locations can be set through `TFIDF_MODEL_DIR`, `MF_CHECKPOINT`, `MF_USERS_PATH`, and `MF_ITEMS_PATH`. Filtered CF checkpoints require their matching compact users mapping.
+API model locations can be set through `TFIDF_MODEL_DIR`, `V3_RETRIEVAL_CHECKPOINT`, `V3_RERANKER_CHECKPOINT` and `V3_FEATURE_DIR`. `V3_USERS_PATH` and `V3_CATALOGUE_PATH` override the fingerprinted source paths when relocating assets. The API recommendation route now serves V3; former `MF_*` API settings are not used. Standalone CF inference still requires its checkpoint's matching compact user mapping.
 
 ## Evaluation notes
 
