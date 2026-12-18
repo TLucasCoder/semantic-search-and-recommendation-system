@@ -17,6 +17,8 @@ class Settings:
     catalogue_path: Path | None = None
     device: str = "cpu"
     inference_threads: int = 1
+    cors_origins: tuple[str, ...] = ("http://localhost:8080", "http://127.0.0.1:8080",
+                                     "https://tlucascoder.github.io")
 
     @classmethod
     def from_env(cls):
@@ -26,6 +28,11 @@ class Settings:
         values = {field: Path(os.environ[env]) for field, env in paths.items() if os.environ.get(env)}
         values["device"] = os.getenv("V3_DEVICE", "cpu")
         values["inference_threads"] = int(os.getenv("INFERENCE_THREADS", "1"))
+        # Origins include scheme and port, but no URL path or trailing slash.
+        if "CORS_ORIGINS" in os.environ:
+            values["cors_origins"] = tuple(origin.strip().rstrip("/")
+                                           for origin in os.environ["CORS_ORIGINS"].split(",")
+                                           if origin.strip())
         if values["inference_threads"] < 1:
             raise ValueError("INFERENCE_THREADS must be a positive integer.")
         return cls(**values)

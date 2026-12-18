@@ -1,0 +1,15 @@
+{
+  "name": "electronics-discovery-demo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "sass --no-source-map --style=expanded scss/styles.scss assets/styles.css",
+    "watch": "sass --no-source-map --watch scss/styles.scss:assets/styles.css",
+    "package:pages": "node scripts/prepare-pages.js",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "sass": "1.97.3"
+  }
+}

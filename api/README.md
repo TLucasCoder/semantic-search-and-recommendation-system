@@ -75,6 +75,7 @@ Set environment variables before starting the server. Paths can be absolute or r
 | `V3_CATALOGUE_PATH` | Fingerprinted catalogue source recorded in the feature manifest |
 | `V3_DEVICE` | `cpu` |
 | `INFERENCE_THREADS` | `1` |
+| `CORS_ORIGINS` | `http://localhost:8080,http://127.0.0.1:8080,https://tlucascoder.github.io` |
 
 Use the source overrides when relocating mappings/catalogue files. Their contents must match the original fingerprints. GPU inference can be enabled with `V3_DEVICE=cuda` in a compatible environment. Restart the process to change models or profile snapshots. The former `MF_*` settings are no longer used by this API.
 
@@ -90,4 +91,4 @@ API tests exercise the actual ASGI routes with deterministic V3 fixtures, withou
 
 A local HTTP smoke check with the real workspace checkpoints also verified both loaded services, all feature routes and exact recommendation agreement with direct V3 inference. Its report is stored locally at `artifacts/workspace/evaluation/api_smoke.json`.
 
-This is a local demo API; authentication and deployment configuration are not included.
+The [static frontend demo](../frontend/README.md) uses these routes directly. `CORS_ORIGINS` sets a comma-separated allowlist of frontend origins (scheme, host and port; no path). An explicitly set value replaces the defaults; an empty value disables cross-origin access. GET requests are allowed without credentials. For a different Pages account or custom domain, set its exact HTTPS origin before starting the backend; never include a repository path in an origin. The frontend guide includes the Pages workflow and HTTPS backend configuration. Authentication is not included.

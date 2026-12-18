@@ -7,3 +7,8 @@ artifacts/
 _pyacache__/
 *.pyc
 docs/module_docs/
+
+# Frontend tooling (compiled CSS is committed for static hosting)
+frontend/node_modules/
+frontend/.npm-cache/
+frontend/dist/

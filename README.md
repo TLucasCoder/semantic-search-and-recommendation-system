@@ -10,11 +10,12 @@ The project covers catalogue preparation, lexical search, collaborative recommen
 
 | User task | Implementation | Current interface |
 | --- | --- | --- |
-| Find products from a text query | TF-IDF search over product text | Python and HTTP API |
+| Find products from a text query | TF-IDF search over product text | Python, HTTP API and web demo |
 | Explore products similar to an item | Item-to-item TF-IDF similarity | Python and HTTP API |
-| Discover products from interaction history | Feature-aware two-tower retrieval followed by MLP reranking | V3 Python inference and HTTP API |
+| Discover products from interaction history | Feature-aware two-tower retrieval followed by MLP reranking | V3 Python inference, HTTP API and web demo |
+| Explore a dataset user's past interactions | Training-window reviewed products and timestamps | HTTP API and web demo |
 
-V3 training, offline evaluation, unified Python inference and the HTTP API are implemented. The API constructs training-only user profiles, excludes prior interactions automatically and returns product details. See the [API guide](api/README.md) for launch instructions and available routes. A user-facing demo and distributable serving bundle are the next delivery steps.
+V3 training, offline evaluation, unified Python inference, the HTTP API and a static frontend demo are implemented. The API constructs training-only user profiles, excludes prior interactions automatically and returns product details. See the [API guide](api/README.md) for available routes and the [frontend guide](frontend/README.md) for local setup and GitHub Pages deployment. A distributable serving bundle remains a separate delivery step.
 
 ## How recommendations work
 
@@ -83,6 +84,7 @@ Cold-item retrieval remains a substantial limitation: approximately 48% of test 
 | Offline evaluation | [src/evaluation/](src/evaluation/) |
 | Search and recommendation inference | [src/model_inference/](src/model_inference/) |
 | HTTP API with V3 recommendations | [api/](api/) |
+| Static search, recommendations and interaction-history demo | [frontend/](frontend/) |
 | Tests | [test/](test/) |
 
 Start with the [run guide](docs/RUNNING.md) for dependencies, artifact requirements, commands and current setup limitations. Generated datasets and model artifacts are excluded from Git; frozen releases and active experiment outputs are kept separately under `artifacts/release/` and `artifacts/workspace/` when available locally.

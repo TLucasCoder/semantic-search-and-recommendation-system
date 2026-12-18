@@ -8,6 +8,8 @@ Use Python with PyTorch, NumPy, SciPy, scikit-learn, joblib and tqdm installed; 
 
 V3 is available through Python inference and the HTTP API. The API serves TF-IDF search and V3 recommendations with automatic history construction/exclusions; see the [API guide](../api/README.md). Its routes have been checked over HTTP using the real workspace checkpoints. Some older model tests still import `src.model`, so full-suite cleanup and dependency locking remain packaging work.
 
+The [frontend demo](../frontend/README.md) provides keyword search, a paginated user selector, personalised recommendations and review-event history. Start the API, then run `python -m http.server 8080 --bind 127.0.0.1 --directory frontend` from the repository root and open `http://127.0.0.1:8080/`. Compiled CSS is included; Node/Sass is only needed when changing styles. The frontend guide documents the configurable API URL, CORS and manual GitHub Pages workflow. GitHub Pages hosts only static files; deploy the API separately over HTTPS.
+
 ## Run
 
 Generated outputs live under one root:

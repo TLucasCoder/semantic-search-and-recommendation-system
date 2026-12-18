@@ -3,6 +3,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import torch
 
@@ -74,6 +75,8 @@ def create_app(settings=None, *, loaders=None):
             app.state.tfidf = app.state.v3 = None
 
     app = FastAPI(title="Product Search and Recommendations", version="3.0", lifespan=lifespan)
+    app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
+                       allow_methods=["GET"], allow_credentials=False)
     app.state.settings = settings
     app.include_router(router)
     return app

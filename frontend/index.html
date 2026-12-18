@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Explore electronics with TF-IDF search and personalised V3 recommendations.">
+  <meta name="color-scheme" content="light">
+  <title>Circuit — Electronics discovery</title>
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./assets/styles.css">
+  <script type="module" src="./js/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./" aria-label="Circuit home"><span class="brand-mark" aria-hidden="true">c.</span>circuit<span class="brand-divider"></span><span class="brand-caption">Electronics discovery</span></a>
+      <span class="demo-label">V3 / DEMO</span>
+    </div>
+  </header>
+
+  <main id="main" class="container">
+    <section class="search-section" aria-labelledby="search-heading">
+      <div class="eyebrow">EXPLORE THE CATALOGUE</div>
+      <h1 id="search-heading">Find your next connection.</h1>
+      <p class="intro">Search electronics by keyword, or discover something new through a user's review history.</p>
+      <form id="search-form" class="search-form" role="search">
+        <label class="sr-only" for="search-query">Search products</label>
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+        <input id="search-query" name="q" type="search" maxlength="1000" required placeholder="Try wireless headphones, USB hub, or HDMI cable" autocomplete="off">
+        <button class="button button-primary" type="submit">Search <span aria-hidden="true">→</span></button>
+      </form>
+      <div class="search-hint"><span class="tag">TF-IDF SEARCH</span><span>Matches your keywords to product information.</span></div>
+      <div id="search-results-section" class="search-results" hidden>
+        <div class="section-heading"><h2>Search results <span id="search-count" class="count"></span></h2><span id="search-context" class="muted"></span></div>
+        <div id="search-status" class="status" role="status" aria-live="polite"></div>
+        <div id="search-results" class="product-grid" aria-label="Search results"></div>
+      </div>
+    </section>
+
+    <section class="workspace" aria-labelledby="workspace-heading">
+      <div class="workspace-intro"><div><div class="eyebrow">A MORE PERSONAL DISCOVERY</div><h2 id="workspace-heading">A different user. A different selection.</h2><p class="muted">Choose a dataset profile to explore recommendations and the interactions behind them.</p></div><span class="tag tag-blue">PERSONALISED / V3</span></div>
+      <div class="profile-bar">
+        <div class="profile-control"><label for="user-select">User profile</label><select id="user-select" disabled aria-describedby="profile-summary"><option value="">Loading profiles…</option></select></div>
+        <p id="profile-summary" class="profile-summary">Fetching available dataset users.</p>
+        <div class="pagination" aria-label="User profile pages"><button id="users-previous" class="button button-small" type="button" disabled aria-label="Previous page of users">← Previous</button><button id="users-next" class="button button-small" type="button" disabled aria-label="Next page of users">Next →</button></div>
+      </div>
+      <div id="users-status" class="status" role="status" aria-live="polite"></div>
+
+      <div class="workspace-columns">
+        <section class="recommendations" aria-labelledby="recommendations-heading">
+          <div class="section-heading"><h3 id="recommendations-heading">Recommended for this user <span id="recommendations-count" class="count"></span></h3><span class="section-kind">DISCOVER</span></div>
+          <p class="section-note">Ranked for the selected profile. Previously reviewed products are excluded.</p>
+          <div id="recommendations-status" class="status" role="status" aria-live="polite"></div>
+          <div id="recommendations" class="product-grid recommendation-grid" aria-label="Recommended products"></div>
+        </section>
+
+        <aside class="history-panel" aria-labelledby="history-heading">
+          <div class="section-heading"><h3 id="history-heading">Interaction history <span id="history-count" class="count"></span></h3></div>
+          <p class="section-note">Past review events, newest first. These are historical interactions, not recommendations.</p>
+          <div id="history-status" class="status" role="status" aria-live="polite"></div>
+          <div id="history" class="history-list" aria-label="Historical review interactions"></div>
+          <button id="history-more" class="button button-small history-more" type="button" hidden>Load more history</button>
+          <p id="history-summary" class="history-summary muted"></p>
+        </aside>
+      </div>
+    </section>
+
+    <noscript><p class="status is-error">Enable JavaScript to search products and load user profiles.</p></noscript>
+  </main>
+
+  <footer class="container site-footer">
+    <p>Built for discovery. <span class="muted">TF-IDF search + V3 recommendations.</span></p>
+    <p class="footer-note">Dataset demo · Product details and prices are historical snapshots. Review text and ratings are not provided by this API.</p>
+    <details class="connection-details"><summary><span id="health-indicator" class="health-indicator" data-state="loading"></span><span id="health-label">Checking API connection…</span></summary><div class="connection-content"><p>API: <code id="api-url"></code></p><p id="health-detail" class="muted"></p><button id="health-retry" type="button" class="button button-small">Check connection</button></div></details>
+  </footer>
+</body>
+</html>
