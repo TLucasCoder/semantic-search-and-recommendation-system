@@ -36,6 +36,20 @@ The retriever learns user and item representations for candidate discovery. The 
 
 The two models have separate training windows, configurations and checkpoints. Retrieval parameters stay frozen during reranker training; the models are composed at inference. Histories use strictly earlier events, and evaluation retains relevant items missed by retrieval as misses.
 
+## demo
+
+This is the demo of search and recommendation frontend.
+
+![front page](docs/images/frontpage.png)
+
+### Product Search
+
+![Product search interface](docs/images/tf-idf_seraching.png)
+
+### Personalised Recommendation
+
+![Recommendation interface](docs/images/personalised_recommendation.png)
+
 ## Measured outcomes
 
 **Search:** unigram TF-IDF achieved **0.7942 NDCG@10** on 30 queries with 747 pooled query/product judgments, outperforming the unigram-plus-bigram configuration. Recall is measured against the judged pool, not exhaustive catalogue relevance.
